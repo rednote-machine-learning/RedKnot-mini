@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import numpy as np
 
-from redknot_mini.router import PrefixFirstRouter
-from redknot_mini.selector import (
+from redknot_mini.core.router import PrefixFirstRouter
+from redknot_mini.core.selector import (
     DocumentSpan,
     SelectionConfig,
     build_region_masks,
     default_question_positions,
     select_active_positions,
 )
-from redknot_mini.thinking import OnlineRuminationGuard, classify_trajectory
+from redknot_mini.core.thinking import OnlineRuminationGuard, classify_trajectory
 
 
 def test_short_chunk_guard_prevents_note_budget_starvation():

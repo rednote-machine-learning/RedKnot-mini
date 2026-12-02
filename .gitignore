@@ -16,6 +16,6 @@ build/
 *.npz
 .DS_Store
 
-# Model weights
-models/
-checkpoints/
+# Model weights (repo root only; do not ignore redknot_mini/models/)
+/models/
+/checkpoints/

@@ -11,8 +11,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from redknot_mini.bank import BankStore, load_bank
-from redknot_mini.engine import RedKnotEngine, get_memory_snapshot
+from redknot_mini.backends.mlx.bank_io import BankStore, load_bank
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine, get_memory_snapshot
 
 
 def main() -> int:

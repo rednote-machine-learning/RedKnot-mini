@@ -1,31 +1,62 @@
-"""RedKnot-mini: Consumer-hardware non-prefix KV cache reuse on Apple Silicon (MLX)."""
-
-from .arch import Gemma4Topology, inspect_topology, unwrap_gemma4
-from .attention import score_queries_causal, sparse_position_attention
-from .bank import BankStore, DocumentBank, capture_document_bank, load_bank, save_bank
-from .engine import GenerationResult, PrefillStats, RedKnotEngine, get_memory_snapshot
-from .planner import AdaptivePlan, AdaptivePlanner, HardwareProfile
-from .qwen3_5 import (
+"""RedKnot-mini: Strict Hot/Cold consumer KV reuse & adaptive inference for Gemma 4 & Qwen 3.8."""
+from .backends import ExLlamaV3Backend, LlamaCppBackend, MLXBackend
+from .backends.mlx.attention import score_queries_causal, sparse_position_attention
+from .backends.mlx.bank_io import BankStore, DocumentBank, capture_document_bank, load_bank, save_bank
+from .backends.mlx.gemma4_exec import GenerationResult, PrefillStats, RedKnotEngine, get_memory_snapshot
+from .backends.mlx.qwen35_exec import (
     DeltaNetAffineSummary,
     Qwen35ChunkBank,
     Qwen35RedKnotEngine,
-    Qwen35Topology,
     capture_qwen35_bank,
     compose_deltanet_state,
     compute_chunk_affine_operator,
-    inspect_qwen35_topology,
     load_qwen35_bank,
     save_qwen35_bank,
 )
-from .router import PrefixFirstRouter, RouteDecision, RouterStats
-from .selector import (
+from .core import (
+    AdaptivePlan,
+    AdaptivePlanner,
+    AsyncBankBuilder,
+    BankArtifact,
+    BankFormatSpec,
+    CancelledError,
+    ColdChunkRecord,
+    ContextSpan,
+    DecodeConfig,
     DocumentSpan,
+    FrontState,
+    HardwareProfile,
+    InferenceBackend,
+    ModelAdapter,
+    ModelSpec,
+    OnlineRuminationGuard,
+    PrefixFirstRouter,
+    PrefillOutput,
+    RouteDecision,
+    RouterStats,
+    RuminationEvent,
+    ScanReport,
     SelectionConfig,
+    TieredStore,
+    TrajectoryReport,
+    classify_trajectory,
     compute_score_concentration,
     extract_contiguous_spans,
 )
+from .models import (
+    Gemma4Adapter,
+    Gemma4Topology,
+    Qwen35Adapter,
+    Qwen35Topology,
+    detect_model_adapter,
+    inspect_any_model,
+    inspect_qwen35_topology,
+    inspect_topology,
+    unwrap_gemma4,
+    unwrap_qwen35,
+)
+from .runtime import RedKnotRuntime
 from .store import IndexedChunk, LocalKnowledgeStore
-from .thinking import OnlineRuminationGuard, RuminationEvent, TrajectoryReport, classify_trajectory
 
 __version__ = "0.2.0"
 
@@ -33,26 +64,46 @@ __all__ = [
     "__version__",
     "AdaptivePlan",
     "AdaptivePlanner",
+    "AsyncBankBuilder",
+    "BankArtifact",
+    "BankFormatSpec",
     "BankStore",
+    "CancelledError",
+    "ColdChunkRecord",
+    "ContextSpan",
+    "DecodeConfig",
     "DeltaNetAffineSummary",
     "DocumentBank",
     "DocumentSpan",
+    "ExLlamaV3Backend",
+    "FrontState",
+    "Gemma4Adapter",
     "Gemma4Topology",
     "GenerationResult",
     "HardwareProfile",
     "IndexedChunk",
+    "InferenceBackend",
+    "LlamaCppBackend",
     "LocalKnowledgeStore",
+    "MLXBackend",
+    "ModelAdapter",
+    "ModelSpec",
     "OnlineRuminationGuard",
     "PrefixFirstRouter",
+    "PrefillOutput",
     "PrefillStats",
+    "Qwen35Adapter",
     "Qwen35ChunkBank",
     "Qwen35RedKnotEngine",
     "Qwen35Topology",
     "RedKnotEngine",
+    "RedKnotRuntime",
     "RouteDecision",
     "RouterStats",
     "RuminationEvent",
+    "ScanReport",
     "SelectionConfig",
+    "TieredStore",
     "TrajectoryReport",
     "capture_document_bank",
     "capture_qwen35_bank",
@@ -60,8 +111,10 @@ __all__ = [
     "compose_deltanet_state",
     "compute_chunk_affine_operator",
     "compute_score_concentration",
+    "detect_model_adapter",
     "extract_contiguous_spans",
     "get_memory_snapshot",
+    "inspect_any_model",
     "inspect_qwen35_topology",
     "inspect_topology",
     "load_bank",
@@ -71,4 +124,5 @@ __all__ = [
     "score_queries_causal",
     "sparse_position_attention",
     "unwrap_gemma4",
+    "unwrap_qwen35",
 ]

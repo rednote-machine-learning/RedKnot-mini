@@ -23,8 +23,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import mlx.core as mx
 
-from .engine import RedKnotEngine, get_memory_snapshot
-from .selector import SelectionConfig
+from .backends.mlx.gemma4_exec import RedKnotEngine, get_memory_snapshot
+from .core.selector import SelectionConfig
 from .store import LocalKnowledgeStore, encode_no_bos, format_prompt_with_documents
 
 T = TypeVar("T")

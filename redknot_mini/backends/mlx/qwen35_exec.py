@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -38,121 +39,19 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask, scaled_do
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
+from ...core.contracts import ContextSpan, FrontState, check_cancelled
+from ...core.selector import (
+    DocumentSpan,
+    SelectionConfig,
+    default_question_positions,
+    select_active_positions,
+)
+from ...core.thinking import OnlineRuminationGuard, RuminationEvent
+from ...models.qwen3_5 import Qwen35Topology, inspect_qwen35_topology, unwrap_qwen35
 from .attention import score_queries_causal, sparse_position_attention
-from .engine import PrefillStats, get_memory_snapshot
+from .gemma4_exec import PrefillStats, get_memory_snapshot
 from .quant import QuantPayload, pack_kv, unpack_kv
 from .rope import RopeSpec, apply_rope_at_positions, apply_rope_contiguous, extract_rope_spec
-from .selector import DocumentSpan, SelectionConfig, default_question_positions, select_active_positions
-
-
-@dataclass(frozen=True)
-class Qwen35Topology:
-    """Auto-discovered architectural topology for Qwen3.8 / Qwen3.5 hybrid models."""
-
-    model_type: str
-    num_hidden_layers: int
-    full_attention_interval: int
-    linear_layers: Tuple[int, ...]
-    full_attention_layers: Tuple[int, ...]
-    hidden_size: int
-    intermediate_size: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    linear_num_key_heads: int
-    linear_num_value_heads: int
-    linear_key_head_dim: int
-    linear_value_head_dim: int
-    linear_conv_kernel_dim: int
-    partial_rotary_factor: float
-    max_position_embeddings: int
-    num_experts: int
-
-    @property
-    def default_anchor_layer(self) -> int:
-        return self.full_attention_layers[0] if self.full_attention_layers else 0
-
-    @property
-    def default_relay_layer(self) -> int:
-        if len(self.full_attention_layers) >= 4:
-            return self.full_attention_layers[len(self.full_attention_layers) // 3]
-        return self.full_attention_layers[-1] if self.full_attention_layers else 0
-
-    @property
-    def stored_full_layers(self) -> Tuple[int, ...]:
-        return tuple(i for i in self.full_attention_layers if i > self.default_anchor_layer)
-
-    @property
-    def stored_linear_layers(self) -> Tuple[int, ...]:
-        return tuple(i for i in self.linear_layers if i > self.default_anchor_layer)
-
-    def estimate_chunk_bank_mb(
-        self, chunk_tokens: int = 4096, *, full_bits: int = 8, state_bits: int = 8, active_m_ratio: float = 0.5
-    ) -> float:
-        """Estimate compact bank disk size (MB) for one chunk of ``chunk_tokens``."""
-        # Full-attention Pre-pRoPE KV (scales linearly with chunk_tokens)
-        n_full = len(self.stored_full_layers)
-        full_b_per_elem = 2.0 if full_bits == 16 else (1.0625 if full_bits == 8 else 0.5625)
-        full_bytes = n_full * 2 * self.num_key_value_heads * self.head_dim * full_b_per_elem * chunk_tokens
-
-        # Gated DeltaNet fixed-size affine summaries (independent of chunk_tokens!)
-        n_lin = len(self.stored_linear_layers)
-        st_b = 2.0 if state_bits == 16 else 1.0625
-        b_bytes = self.linear_num_value_heads * self.linear_value_head_dim * self.linear_key_head_dim * st_b
-        m_bytes = self.linear_num_value_heads * self.linear_key_head_dim * self.linear_key_head_dim * st_b * active_m_ratio
-        conv_dim = 2 * self.linear_num_key_heads * self.linear_key_head_dim + self.linear_num_value_heads * self.linear_value_head_dim
-        conv_bytes = (self.linear_conv_kernel_dim - 1) * conv_dim * 2.0
-        lin_bytes = n_lin * (b_bytes + m_bytes + conv_bytes)
-        return (full_bytes + lin_bytes) / (1024.0 * 1024.0)
-
-    def summary(self) -> str:
-        mb_4k = self.estimate_chunk_bank_mb(4096, full_bits=8, state_bits=8)
-        return (
-            f"Qwen35Topology({self.model_type}): {self.num_hidden_layers}L "
-            f"({len(self.linear_layers)} GatedDeltaNet + {len(self.full_attention_layers)} FullAttn, "
-            f"ratio={self.full_attention_interval-1}:1) | anchor=L{self.default_anchor_layer} | "
-            f"Full(H={self.num_attention_heads}, KV={self.num_key_value_heads}, D={self.head_dim}, pRoPE={self.partial_rotary_factor}) | "
-            f"GDN(Hk={self.linear_num_key_heads}, Hv={self.linear_num_value_heads}, Dk={self.linear_key_head_dim}, Dv={self.linear_value_head_dim}, conv={self.linear_conv_kernel_dim}) | "
-            f"Est 4K chunk bank={mb_4k:.1f} MB (INT8)"
-        )
-
-
-def unwrap_qwen35(model: Any) -> Tuple[Any, Any, Any]:
-    """Return ``(outer_model, text_lm, text_backbone)`` for Qwen3.5 / Qwen3.8 models."""
-    if hasattr(model, "language_model"):
-        text_lm = model.language_model
-        text_backbone = text_lm.model
-        return model, text_lm, text_backbone
-    if hasattr(model, "model") and hasattr(model.model, "layers"):
-        return model, model, model.model
-    raise TypeError(f"Expected Qwen3_5 model, got {type(model).__name__}")
-
-
-def inspect_qwen35_topology(model: Any) -> Qwen35Topology:
-    _, text_lm, text = unwrap_qwen35(model)
-    args = text_lm.args
-    lin_layers = tuple(i for i, l in enumerate(text.layers) if getattr(l, "is_linear", False))
-    full_layers = tuple(i for i, l in enumerate(text.layers) if not getattr(l, "is_linear", False))
-    return Qwen35Topology(
-        model_type=str(getattr(args, "model_type", "qwen3_5_text")),
-        num_hidden_layers=int(args.num_hidden_layers),
-        full_attention_interval=int(args.full_attention_interval),
-        linear_layers=lin_layers,
-        full_attention_layers=full_layers,
-        hidden_size=int(args.hidden_size),
-        intermediate_size=int(args.intermediate_size),
-        num_attention_heads=int(args.num_attention_heads),
-        num_key_value_heads=int(args.num_key_value_heads),
-        head_dim=int(args.head_dim),
-        linear_num_key_heads=int(args.linear_num_key_heads),
-        linear_num_value_heads=int(args.linear_num_value_heads),
-        linear_key_head_dim=int(args.linear_key_head_dim),
-        linear_value_head_dim=int(args.linear_value_head_dim),
-        linear_conv_kernel_dim=int(args.linear_conv_kernel_dim),
-        partial_rotary_factor=float(getattr(args, "partial_rotary_factor", 0.25)),
-        max_position_embeddings=int(getattr(args, "max_position_embeddings", 262144)),
-        num_experts=int(getattr(args, "num_experts", 0)),
-    )
 
 
 @dataclass
@@ -509,7 +408,12 @@ class Qwen35RedKnotEngine:
             logits = self.text_lm.lm_head(out)
         return logits[0, -1, :]
 
-    def prefill_full_native(self, token_ids: Sequence[int]) -> Tuple[mx.array, List[Any], PrefillStats]:
+    def prefill_full_native(
+        self,
+        token_ids: Sequence[int],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[mx.array, List[Any], PrefillStats]:
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         ids = [int(t) for t in token_ids]
@@ -517,6 +421,7 @@ class Qwen35RedKnotEngine:
         cache = self.text_lm.make_cache()
         logits = None
         for s in range(0, n, self.chunk_size):
+            check_cancelled(cancel_event)
             e = min(n, s + self.chunk_size)
             logits = self.outer_model(mx.array(ids[s:e], dtype=mx.int32)[None], cache=cache)
             mx.eval(logits)
@@ -545,7 +450,7 @@ class Qwen35RedKnotEngine:
         self,
         layer_idx: int,
         total_len: int,
-        documents: Sequence[DocumentSpan],
+        documents: Sequence[ContextSpan],
         bank_map: Dict[str, Qwen35ChunkBank],
         dtype: mx.Dtype,
     ) -> Tuple[mx.array, mx.array]:
@@ -560,6 +465,12 @@ class Qwen35RedKnotEngine:
                 gap = doc.start - cursor
                 k_segs.append(mx.zeros((1, n_kv, gap, d), dtype=dtype))
                 v_segs.append(mx.zeros((1, n_kv, gap, d), dtype=dtype))
+            # Hybrid Hot/Warm: Hot/unbanked spans use zero placeholders overwritten 100% online!
+            if not doc.is_warm_reusable or doc.doc_id not in bank_map:
+                k_segs.append(mx.zeros((1, n_kv, doc.length, d), dtype=dtype))
+                v_segs.append(mx.zeros((1, n_kv, doc.length, d), dtype=dtype))
+                cursor = doc.end
+                continue
             bank = bank_map[doc.doc_id]
             k_pre = unpack_kv(bank.full_kv[(layer_idx, "k")], dtype=dtype).transpose(1, 0, 2)[None]
             v_t = unpack_kv(bank.full_kv[(layer_idx, "v")], dtype=dtype).transpose(1, 0, 2)[None]
@@ -575,56 +486,31 @@ class Qwen35RedKnotEngine:
         v_full = v_segs[0] if len(v_segs) == 1 else mx.concatenate(v_segs, axis=2)
         return k_full, v_full
 
-    def prefill_redknot(
+    def prefill_front_and_score(
         self,
         token_ids: Sequence[int],
-        documents: Sequence[DocumentSpan],
-        bank_map: Dict[str, Qwen35ChunkBank],
+        question_positions: Sequence[int],
         *,
-        selection_cfg: Optional[SelectionConfig] = None,
-        question_positions: Optional[Sequence[int]] = None,
-    ) -> Tuple[mx.array, List[Any], PrefillStats]:
-        """Run chunk-adaptive non-prefix prefill on Qwen3.8 / Qwen3.5.
-
-        Unselected document chunks skip all DeltaNet scans & MLPs via O(1) affine
-        composition ``S = S @ M_d + B_d`` while selected chunks and non-doc spans
-        execute contiguously and hand off cleanly to stock mlx-lm decode.
-        """
-        cfg = (
-            SelectionConfig(
-                method="onestage12",
-                final_fraction=0.20,
-                head_width=0,
-                tail_width=0,
-                last_tail_width=0,
-                granularity="chunk",
-            )
-            if selection_cfg is None
-            else selection_cfg
-        )
-        if cfg.method in ("full", "full_compact"):
-            return self.prefill_full_native(token_ids)
-
+        need_scores: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> FrontState:
+        """Run dense front ``L0..L_anchor`` (6.25% of 64L Qwen3.8-27B) and return scores."""
         mx.reset_peak_memory()
         t0 = time.perf_counter()
         topo = self.topology
         anchor = topo.default_anchor_layer
         ids_np = np.asarray(token_ids, dtype=np.int32)
         n = len(ids_np)
-        q_pos_np = (
-            default_question_positions(n, documents)
-            if question_positions is None
-            else np.asarray(question_positions, dtype=np.int32)
-        )
+        q_pos_np = np.asarray(question_positions, dtype=np.int32)
         q_set = set(int(p) for p in q_pos_np)
 
-        # ---- Stage 0: Dense Front L0 .. anchor (only 6.25% of 64L Qwen3.8-27B!) ----
         cache = self.text_lm.make_cache()
         h_chunks: List[mx.array] = []
         q_anchor_vecs: List[mx.array] = []
         q_anchor_pos: List[np.ndarray] = []
 
         for s in range(0, n, self.chunk_size):
+            check_cancelled(cancel_event)
             e = min(n, s + self.chunk_size)
             h = self.text.embed_tokens(mx.array(ids_np[s:e], dtype=mx.int32)[None])
             fa_mask = create_attention_mask(h, cache[anchor])
@@ -632,7 +518,7 @@ class Qwen35RedKnotEngine:
 
             for i in range(anchor + 1):
                 layer = self.text.layers[i]
-                if i == anchor and not layer.is_linear:
+                if i == anchor and need_scores and not layer.is_linear:
                     local_q = [p - s for p in range(s, e) if p in q_set]
                     if local_q:
                         attn = layer.self_attn
@@ -658,10 +544,9 @@ class Qwen35RedKnotEngine:
             h_chunks.append(h)
 
         h_anchor = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
-        dtype = h_anchor.dtype
-
         score_np: Optional[np.ndarray] = None
-        if q_anchor_vecs:
+        if need_scores and q_anchor_vecs:
+            check_cancelled(cancel_event)
             q_cat = q_anchor_vecs[0] if len(q_anchor_vecs) == 1 else mx.concatenate(q_anchor_vecs, axis=2)
             qp_cat = np.concatenate(q_anchor_pos)
             k_anchor = cache[anchor].keys[:, :, : cache[anchor].offset, :]
@@ -671,30 +556,68 @@ class Qwen35RedKnotEngine:
             mx.eval(sc_mx)
             score_np = np.asarray(sc_mx, dtype=np.float32)
 
-        t_front = time.perf_counter()
+        return FrontState(
+            prompt_tokens=n,
+            anchor_layer=anchor,
+            anchor_scores=score_np,
+            front_s=time.perf_counter() - t0,
+            opaque={"cache": cache, "h_anchor": h_anchor, "t0": t0},
+        )
 
-        # ---- Partition prompt into ordered contiguous segments (active vs affine-skipped) ----
+    def prefill_hybrid_tail(
+        self,
+        front: FrontState,
+        documents: Sequence[ContextSpan],
+        bank_map: Dict[str, Qwen35ChunkBank],
+        *,
+        selection_cfg: Optional[SelectionConfig] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[mx.array, List[Any], PrefillStats]:
+        """Run Hybrid Hot/Warm DeltaNet affine + contiguous chunk refresh from ``FrontState``."""
+        cfg = (
+            SelectionConfig(
+                method="onestage12",
+                final_fraction=0.20,
+                head_width=0,
+                tail_width=0,
+                last_tail_width=0,
+                granularity="chunk",
+            )
+            if selection_cfg is None
+            else selection_cfg
+        )
+        topo = self.topology
+        anchor = front.anchor_layer
+        cache = front.opaque["cache"]
+        h_anchor = front.opaque["h_anchor"]
+        t0 = front.opaque["t0"]
+        t_front = t0 + front.front_s
+        n = front.prompt_tokens
+        dtype = h_anchor.dtype
+        avail_banks = set(bank_map.keys())
+
         frac = cfg.resolved_fractions()[-1]
         active_pos, _ = select_active_positions(
             seq_len=n,
             documents=documents,
-            scores=score_np,
+            scores=front.anchor_scores,
             fraction=frac,
             cfg=cfg,
             target_body_rows=cfg.target_body_rows,
+            available_bank_ids=avail_banks,
         )
         active_set_mask = np.zeros(n, dtype=bool)
         active_set_mask[active_pos] = True
 
-        # Build ordered segments: ("online", start, end, None) or ("affine", start, end, doc_id)
+        # Ordered segments: Hot/unbanked OR selected Warm chunks run "online" contiguously;
+        # unselected Warm chunks run O(1) "affine" composition S = S @ M_d + B_d!
         segments: List[Tuple[str, int, int, Optional[str]]] = []
         cursor = 0
         for doc in documents:
             if doc.start > cursor:
                 segments.append(("online", cursor, doc.start, None))
-            # If any interior token of this chunk was selected, run the whole chunk online
-            # (guarantees 100% contiguous conv1d & DeltaNet recurrence!)
-            if cfg.method == "all" or bool(np.any(active_set_mask[doc.start : doc.end])):
+            is_warm = doc.is_warm_reusable and (doc.doc_id in bank_map)
+            if cfg.method == "all" or not is_warm or bool(np.any(active_set_mask[doc.start : doc.end])):
                 segments.append(("online", doc.start, doc.end, doc.doc_id))
             else:
                 segments.append(("affine", doc.start, doc.end, doc.doc_id))
@@ -702,7 +625,6 @@ class Qwen35RedKnotEngine:
         if cursor < n:
             segments.append(("online", cursor, n, None))
 
-        # Keep hidden states strictly for online segments
         seg_h: List[Optional[mx.array]] = [
             h_anchor[:, s:e, :] if kind == "online" else None
             for kind, s, e, _ in segments
@@ -713,17 +635,14 @@ class Qwen35RedKnotEngine:
         online_body_rows = sum(e - s for kind, s, e, did in segments if kind == "online" and did is not None)
         body_total = sum(d.length for d in documents)
 
-        # ---- Layers L_anchor+1 .. L_last ----
         mid_rows = 0
         for i in range(anchor + 1, topo.num_hidden_layers):
+            check_cancelled(cancel_event)
             layer = self.text.layers[i]
             slot = cache[i]
             mid_rows += len(online_pos_np)
 
             if layer.is_linear:
-                # Walk prompt segments in causal order:
-                # - "affine": O(1) S = S @ M_d + B_d (skips DeltaNet + MLP completely!)
-                # - "online": exact native contiguous GatedDeltaNet + MLP
                 assert isinstance(slot, ArraysCache)
                 for s_idx, (kind, st, ed, did) in enumerate(segments):
                     if kind == "affine":
@@ -738,7 +657,6 @@ class Qwen35RedKnotEngine:
                         seg_h[s_idx] = layer(hx, mask=None, cache=slot)
                 mx.eval([x for x in seg_h if x is not None])
             else:
-                # Full-Attention layer: Pre-pRoPE bank splice + gated sparse attention on online spans
                 assert isinstance(slot, KVCache)
                 attn = layer.self_attn
                 k_full, v_full = self._rebuild_full_kv(i, n, documents, bank_map, dtype)
@@ -772,7 +690,6 @@ class Qwen35RedKnotEngine:
                 h_out = h_out + layer.mlp(layer.post_attention_layernorm(h_out))
                 mx.eval(h_out, slot.keys, slot.values)
 
-                # Split h_out back into online segments
                 off = 0
                 for s_idx, (kind, st, ed, _) in enumerate(segments):
                     if kind == "online":
@@ -794,7 +711,7 @@ class Qwen35RedKnotEngine:
                 prompt_tokens=n,
                 body_tokens=body_total,
                 prefill_s=t_end - t0,
-                front_s=t_front - t0,
+                front_s=front.front_s,
                 middle_s=t_end - t_front,
                 minimal_cone=False,
                 anchor_layer=anchor,
@@ -808,3 +725,75 @@ class Qwen35RedKnotEngine:
                 route="redknot_qwen35",
             ),
         )
+
+    def prefill_redknot(
+        self,
+        token_ids: Sequence[int],
+        documents: Sequence[DocumentSpan],
+        bank_map: Dict[str, Qwen35ChunkBank],
+        *,
+        selection_cfg: Optional[SelectionConfig] = None,
+        question_positions: Optional[Sequence[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[mx.array, List[Any], PrefillStats]:
+        """Run chunk-adaptive Hybrid Hot/Warm prefill on Qwen3.8 / Qwen3.5."""
+        cfg = (
+            SelectionConfig(
+                method="onestage12",
+                final_fraction=0.20,
+                head_width=0,
+                tail_width=0,
+                last_tail_width=0,
+                granularity="chunk",
+            )
+            if selection_cfg is None
+            else selection_cfg
+        )
+        if cfg.method in ("full", "full_compact"):
+            return self.prefill_full_native(token_ids, cancel_event=cancel_event)
+
+        n = len(token_ids)
+        q_pos_np = (
+            default_question_positions(n, documents)
+            if question_positions is None
+            else np.asarray(question_positions, dtype=np.int32)
+        )
+        front = self.prefill_front_and_score(
+            token_ids, q_pos_np, need_scores=(cfg.method != "all"), cancel_event=cancel_event
+        )
+        return self.prefill_hybrid_tail(
+            front, documents, bank_map, selection_cfg=cfg, cancel_event=cancel_event
+        )
+
+    def decode(
+        self,
+        first_logits: mx.array,
+        cache: List[Any],
+        *,
+        max_tokens: int = 256,
+        temperature: float = 0.0,
+        eos_ids: Optional[set[int]] = None,
+        on_token: Optional[Callable[[int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[List[int], float, str, Optional[RuminationEvent]]:
+        t0 = time.perf_counter()
+        generated: List[int] = []
+        stop_reason = "length"
+        logits = first_logits
+        eos = eos_ids if eos_ids is not None else set()
+        for step in range(max_tokens):
+            check_cancelled(cancel_event)
+            tok_mx = mx.argmax(logits, axis=-1) if temperature <= 0.0 else mx.random.categorical(logits / float(temperature))
+            mx.eval(tok_mx)
+            tok_id = int(tok_mx.item())
+            generated.append(tok_id)
+            if on_token is not None:
+                on_token(tok_id)
+            if tok_id in eos:
+                stop_reason = "stop"
+                break
+            if step + 1 >= max_tokens:
+                break
+            logits = self.outer_model(mx.array([[tok_id]], dtype=mx.int32), cache=cache)[0, -1, :]
+            mx.eval(logits)
+        return generated, time.perf_counter() - t0, stop_reason, None

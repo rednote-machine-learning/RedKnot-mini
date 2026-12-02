@@ -7,7 +7,7 @@ import threading
 import urllib.request
 from pathlib import Path
 
-from redknot_mini.engine import RedKnotEngine
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine
 from redknot_mini.server import run_server
 from redknot_mini.store import LocalKnowledgeStore
 

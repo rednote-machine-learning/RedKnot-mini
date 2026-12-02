@@ -27,7 +27,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .arch import Gemma4Topology, inspect_topology, unwrap_gemma4
+from ...models.gemma4 import Gemma4Topology, inspect_topology, unwrap_gemma4
 from .quant import QuantPayload, pack_kv, unpack_kv
 
 

@@ -8,9 +8,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .bank import BankStore, DocumentBank
-from .engine import RedKnotEngine
-from .selector import DocumentSpan
+from .backends.mlx.bank_io import BankStore, DocumentBank
+from .backends.mlx.gemma4_exec import RedKnotEngine
+from .core.selector import DocumentSpan
 
 
 DEFAULT_EXTENSIONS = {

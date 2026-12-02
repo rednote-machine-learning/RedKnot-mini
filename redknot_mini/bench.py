@@ -22,8 +22,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .selector import DocumentSpan
-from .store import encode_no_bos, format_prompt_with_documents
+from .core.selector import DocumentSpan
+from .core.tiered_store import encode_no_bos, format_prompt_with_documents
 
 
 @dataclass

@@ -12,8 +12,12 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from redknot_mini.engine import RedKnotEngine, get_memory_snapshot, query_macos_swap_used_mb
-from redknot_mini.selector import SelectionConfig
+from redknot_mini.backends.mlx.gemma4_exec import (
+    RedKnotEngine,
+    get_memory_snapshot,
+    query_macos_swap_used_mb,
+)
+from redknot_mini.core.selector import SelectionConfig
 
 
 def _machine_info() -> dict:

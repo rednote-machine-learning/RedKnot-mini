@@ -12,7 +12,8 @@ from typing import Any, Dict, List
 
 import mlx.core as mx
 
-from redknot_mini.bank import BankStore
+from redknot_mini.backends.mlx.bank_io import BankStore
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine, get_memory_snapshot
 from redknot_mini.bench import (
     BenchCase,
     generate_multihop_qa_cases,
@@ -21,9 +22,8 @@ from redknot_mini.bench import (
     paired_bootstrap_ci,
     score_prediction,
 )
-from redknot_mini.engine import RedKnotEngine, get_memory_snapshot
-from redknot_mini.router import longest_common_prefix
-from redknot_mini.selector import SelectionConfig
+from redknot_mini.core.router import longest_common_prefix
+from redknot_mini.core.selector import SelectionConfig
 
 
 def _verify_zero_prefix_hit(cases: List[BenchCase]) -> Dict[str, Any]:

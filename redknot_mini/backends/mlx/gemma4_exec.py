@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -27,13 +28,9 @@ import numpy as np
 from mlx_lm.models.base import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 
-from .arch import Gemma4Topology, inspect_topology, unwrap_gemma4
-from .attention import score_queries_causal, sparse_position_attention
-from .bank import DocumentBank, _compute_chunk_ple, _finish_decoder_layer_dense
-from .quant import unpack_kv
-from .rope import RopeSpec, apply_rope_at_positions, apply_rope_contiguous, extract_rope_spec
-from .router import PrefixFirstRouter, RouteDecision
-from .selector import (
+from ...core.contracts import ContextSpan, FrontState, check_cancelled
+from ...core.router import PrefixFirstRouter, RouteDecision
+from ...core.selector import (
     DocumentSpan,
     SelectionConfig,
     build_region_masks,
@@ -41,7 +38,12 @@ from .selector import (
     make_random_scores,
     select_active_positions,
 )
-from .thinking import OnlineRuminationGuard, RuminationEvent
+from ...core.thinking import OnlineRuminationGuard, RuminationEvent
+from ...models.gemma4 import Gemma4Topology, inspect_topology, unwrap_gemma4
+from .attention import score_queries_causal, sparse_position_attention
+from .bank_io import DocumentBank, _compute_chunk_ple, _finish_decoder_layer_dense
+from .quant import unpack_kv
+from .rope import RopeSpec, apply_rope_at_positions, apply_rope_contiguous, extract_rope_spec
 
 
 def query_macos_swap_used_mb() -> float:
@@ -294,6 +296,7 @@ class RedKnotEngine:
         token_ids: Sequence[int],
         *,
         chunk_size: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[mx.array, List[Any], PrefillStats]:
         """Stock mlx-lm chunked full prefill baseline (runs all layers over all tokens)."""
         mx.reset_peak_memory()
@@ -305,6 +308,7 @@ class RedKnotEngine:
 
         logits = None
         for start in range(0, n, cs):
+            check_cancelled(cancel_event)
             end = min(n, start + cs)
             chunk = mx.array(ids[start:end], dtype=mx.int32)[None]
             logits = self.outer_model(chunk, cache=cache)
@@ -343,6 +347,7 @@ class RedKnotEngine:
         token_ids: Sequence[int],
         *,
         chunk_size: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[mx.array, List[Any], PrefillStats]:
         """100% bit-exact Full prefill using 1-row MinimalCone on KV-shared tail layers.
 
@@ -352,7 +357,9 @@ class RedKnotEngine:
         """
         topo = self.topology
         if not topo.has_kv_sharing:
-            logits, cache, st = self.prefill_full_native(token_ids, chunk_size=chunk_size)
+            logits, cache, st = self.prefill_full_native(
+                token_ids, chunk_size=chunk_size, cancel_event=cancel_event
+            )
             st.method = "full_compact"
             return logits, cache, st
 
@@ -367,6 +374,7 @@ class RedKnotEngine:
         pli_last: Optional[mx.array] = None
 
         for start in range(0, n, cs):
+            check_cancelled(cancel_event)
             end = min(n, start + cs)
             chunk = mx.array(ids[start:end], dtype=mx.int32)[None]
             h = self.text.embed_tokens(chunk) * self.text.embed_scale
@@ -533,6 +541,14 @@ class RedKnotEngine:
                 k_segs.append(mx.zeros((1, n_kv, gap, d), dtype=dtype))
                 v_segs.append(mx.zeros((1, n_kv, gap, d), dtype=dtype))
 
+            # Hybrid Hot/Warm separation: Hot/dirty/unbanked spans use zero placeholders
+            # and are 100% overwritten online by _run_selected_layer!
+            if not doc.is_warm_reusable or doc.doc_id not in bank_map:
+                k_segs.append(mx.zeros((1, n_kv, doc.length, d), dtype=dtype))
+                v_segs.append(mx.zeros((1, n_kv, doc.length, d), dtype=dtype))
+                cursor = doc.end
+                continue
+
             bank = bank_map[doc.doc_id]
             if bank.num_tokens != doc.length:
                 raise ValueError(
@@ -661,6 +677,8 @@ class RedKnotEngine:
         scores = np.full(n, -np.inf, dtype=np.float32)
 
         for doc in documents:
+            if not doc.is_warm_reusable or doc.doc_id not in bank_map:
+                continue
             bank = bank_map[doc.doc_id]
             for s in range(doc.start, doc.end, self.chunk_size):
                 e = min(doc.end, s + self.chunk_size)
@@ -697,51 +715,32 @@ class RedKnotEngine:
     # ------------------------------------------------------------------
     # Path 3: RedKnot-Anchor Non-Prefix Direct Sparse Prefill
     # ------------------------------------------------------------------
-    def prefill_redknot(
+    def prefill_front_and_score(
         self,
         token_ids: Sequence[int],
-        documents: Sequence[DocumentSpan],
-        bank_map: Dict[str, DocumentBank],
+        question_positions: Sequence[int],
         *,
-        selection_cfg: Optional[SelectionConfig] = None,
-        question_positions: Optional[Sequence[int]] = None,
         anchor_layer: Optional[int] = None,
-        relay_layer: Optional[int] = None,
-        minimal_cone: bool = True,
-        promote_from_front: bool = False,
-        adaptive_planner: Optional[Any] = None,
-        adaptive_plan: Optional[Any] = None,
-    ) -> Tuple[mx.array, List[Any], PrefillStats]:
-        """Execute RedKnot-Anchor non-prefix sparse prefill on Apple Silicon MLX."""
-        cfg = SelectionConfig() if selection_cfg is None else selection_cfg
-        if cfg.method == "full":
-            return self.prefill_full_native(token_ids)
-        if cfg.method == "full_compact":
-            return self.prefill_full_tail_compact(token_ids)
-
+        need_scores: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> FrontState:
+        """Run dense front ``L0..anchor`` and return backend-neutral pure-question scores."""
         mx.reset_peak_memory()
         t_start = time.perf_counter()
-
         topo = self.topology
         anchor = topo.default_anchor_layer if anchor_layer is None else int(anchor_layer)
-        relay = topo.default_relay_layer if relay_layer is None else int(relay_layer)
         ids_np = np.asarray(token_ids, dtype=np.int32)
         n = len(ids_np)
-        q_pos_np = (
-            default_question_positions(n, documents)
-            if question_positions is None
-            else np.asarray(question_positions, dtype=np.int32)
-        )
+        q_pos_np = np.asarray(question_positions, dtype=np.int32)
+        q_set = set(int(p) for p in q_pos_np)
 
-        # ---- Stage 0: Dense Front L0 .. anchor_layer (chunked for bounded RAM) ----
         cache = self.text_lm.make_cache()
         h_anchor_chunks: List[mx.array] = []
         q_anchor_vecs: List[mx.array] = []
         q_anchor_pos: List[np.ndarray] = []
-        q_set = set(int(p) for p in q_pos_np)
-        need_anchor_score = cfg.method in ("progressive12", "progressive20", "progressive30", "onestage12")
 
         for start in range(0, n, self.chunk_size):
+            check_cancelled(cancel_event)
             end = min(n, start + self.chunk_size)
             chunk = mx.array(ids_np[start:end], dtype=mx.int32)[None]
             h = self.text.embed_tokens(chunk) * self.text.embed_scale
@@ -761,8 +760,7 @@ class RedKnotEngine:
                         )
                 pli_i = pli[:, :, i, :] if pli is not None else None
 
-                if i == anchor and need_anchor_score:
-                    # Capture exact rotated Q for pure-question positions in this chunk
+                if i == anchor and need_scores:
                     local_q = [p - start for p in range(start, end) if p in q_set]
                     if local_q:
                         attn = layer.self_attn
@@ -786,7 +784,6 @@ class RedKnotEngine:
             mx.eval(h, [cache[i].state for i in range(anchor + 1)])
             h_anchor_chunks.append(h)
 
-        # Trim SWA front caches immediately
         _compact_rotating_caches(cache[: anchor + 1], topo)
         h_anchor = (
             h_anchor_chunks[0]
@@ -794,10 +791,10 @@ class RedKnotEngine:
             else mx.concatenate(h_anchor_chunks, axis=1)
         )
         del h_anchor_chunks
-        embed_dtype = h_anchor.dtype
 
         score_anchor_np: Optional[np.ndarray] = None
-        if need_anchor_score:
+        if need_scores and q_anchor_vecs:
+            check_cancelled(cancel_event)
             q_cat = (
                 q_anchor_vecs[0]
                 if len(q_anchor_vecs) == 1
@@ -813,23 +810,50 @@ class RedKnotEngine:
             )
             mx.eval(sc_mx)
             score_anchor_np = np.asarray(sc_mx, dtype=np.float32)
-            del q_anchor_vecs, q_cat, sc_mx
 
-        t_front_done = time.perf_counter()
+        return FrontState(
+            prompt_tokens=n,
+            anchor_layer=anchor,
+            anchor_scores=score_anchor_np,
+            front_s=time.perf_counter() - t_start,
+            opaque={"cache": cache, "h_anchor": h_anchor, "ids_np": ids_np, "t_start": t_start},
+        )
 
-        # Optional Axis-3 score-concentration adaptive budget upgrade after anchor layer
-        if adaptive_planner is not None and adaptive_plan is not None and score_anchor_np is not None:
-            adaptive_plan = adaptive_planner.adapt_budget_from_anchor(
-                adaptive_plan,
-                anchor_scores=score_anchor_np,
-                documents=documents,
-                prompt_tokens=n,
-                has_kv_sharing=topo.has_kv_sharing,
-            )
-            cfg = adaptive_plan.selection_cfg
+    def prefill_hybrid_tail(
+        self,
+        front: FrontState,
+        documents: Sequence[ContextSpan],
+        bank_map: Dict[str, DocumentBank],
+        *,
+        selection_cfg: Optional[SelectionConfig] = None,
+        question_positions: Optional[Sequence[int]] = None,
+        relay_layer: Optional[int] = None,
+        minimal_cone: bool = True,
+        promote_from_front: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[mx.array, List[Any], PrefillStats]:
+        """Complete Hybrid Hot/Warm sparse middle + MinimalCone tail from a ``FrontState``."""
+        cfg = SelectionConfig() if selection_cfg is None else selection_cfg
+        topo = self.topology
+        anchor = front.anchor_layer
+        relay = topo.default_relay_layer if relay_layer is None else int(relay_layer)
+        cache = front.opaque["cache"]
+        h_anchor = front.opaque["h_anchor"]
+        ids_np = front.opaque["ids_np"]
+        t_start = front.opaque["t_start"]
+        t_front_done = t_start + front.front_s
+        n = front.prompt_tokens
+        embed_dtype = h_anchor.dtype
+        score_anchor_np = front.anchor_scores
+        q_pos_np = (
+            default_question_positions(n, documents)
+            if question_positions is None
+            else np.asarray(question_positions, dtype=np.int32)
+        )
+        avail_banks = set(bank_map.keys())
 
-        # ---- Stage 1 Selection ----
-        body_mask, _, _ = build_region_masks(n, documents, cfg)
+        # ---- Stage 1 Selection (Warm spans sparsified; Hot spans forced 100% online) ----
+        body_mask, _, _ = build_region_masks(n, documents, cfg, available_bank_ids=avail_banks)
         body_count = int(body_mask.sum())
         fractions = cfg.resolved_fractions()
         is_progressive = cfg.method in ("progressive12", "progressive20", "progressive30") and relay > anchor
@@ -850,6 +874,7 @@ class RedKnotEngine:
             cfg=cfg,
             previous_positions=None,
             target_body_rows=s1_target,
+            available_bank_ids=avail_banks,
         )
         stage_logs: List[Dict[str, Any]] = [
             {
@@ -863,8 +888,8 @@ class RedKnotEngine:
         h = h_anchor[:, mx.array(pos_np, dtype=mx.int32), :]
         pli_pos = self._compute_ple_for_positions(ids_np, pos_np)
         if not is_progressive:
-            del h_anchor
             h_anchor = None
+            front.opaque["h_anchor"] = None
         mx.eval(h)
 
         # ---- Sparse Middle Layers: anchor + 1 .. first_kv_shared_layer - 1 ----
@@ -876,6 +901,7 @@ class RedKnotEngine:
         last_swa_full_kv: Optional[Tuple[mx.array, mx.array]] = None
 
         for i in range(anchor + 1, topo.first_kv_shared_layer):
+            check_cancelled(cancel_event)
             middle_layer_rows += int(len(pos_np))
             t_rb = time.perf_counter()
             k_full, v_full = self._rebuild_layer_kv_from_bank(
@@ -932,6 +958,7 @@ class RedKnotEngine:
                     cfg=cfg,
                     previous_positions=pos_np,
                     target_body_rows=cfg.target_body_rows,
+                    available_bank_ids=avail_banks,
                 )
 
                 if len(added_np) > 0:
@@ -940,6 +967,7 @@ class RedKnotEngine:
                     pli_added = self._compute_ple_for_positions(ids_np, added_np)
 
                     for t in range(anchor + 1, i + 1):
+                        check_cancelled(cancel_event)
                         middle_layer_rows += int(len(added_np))
                         t_rb2 = time.perf_counter()
                         kk, vv = self._rebuild_layer_kv_from_bank(
@@ -958,7 +986,6 @@ class RedKnotEngine:
                         )
                         mx.eval(promoted, add_k, add_v)
 
-                        # Patch newly promoted rows into cache[t] (and full SWA buffer if minimal_cone=False)
                         slot = cache[t]
                         if topo.is_global(t):
                             add_mx = mx.array(added_np, dtype=mx.int32)
@@ -980,7 +1007,6 @@ class RedKnotEngine:
                                 slot.values[:, :, cp_mx, :] = add_v[:, :, lk_mx, :]
                         del kk, vv
 
-                    # Merge h (at pos_np) and promoted (at added_np) into sorted new_pos_np
                     merged = mx.zeros((1, len(new_pos_np), h.shape[-1]), dtype=h.dtype)
                     idx_old = mx.array(np.searchsorted(new_pos_np, pos_np), dtype=mx.int32)
                     idx_add = mx.array(np.searchsorted(new_pos_np, added_np), dtype=mx.int32)
@@ -1012,9 +1038,11 @@ class RedKnotEngine:
                 )
                 history.clear()
                 h_anchor = None
+                front.opaque["h_anchor"] = None
                 backfill_s += time.perf_counter() - t_bf
 
         t_middle_done = time.perf_counter()
+        check_cancelled(cancel_event)
 
         # ---- Shared-KV Tail Layers (L24..L41 on E4B, L15..L34 on E2B) ----
         assert int(pos_np[-1]) == n - 1, "Final prompt token must remain active."
@@ -1045,7 +1073,7 @@ class RedKnotEngine:
             prompt_tokens=n,
             body_tokens=body_count,
             prefill_s=t_end - t_start,
-            front_s=t_front_done - t_start,
+            front_s=front.front_s,
             middle_s=(t_middle_done - t_front_done) - backfill_s,
             backfill_s=backfill_s,
             tail_s=t_end - t_middle_done,
@@ -1064,6 +1092,67 @@ class RedKnotEngine:
             route="redknot",
         )
         return last_logits, cache, stats
+
+    def prefill_redknot(
+        self,
+        token_ids: Sequence[int],
+        documents: Sequence[DocumentSpan],
+        bank_map: Dict[str, DocumentBank],
+        *,
+        selection_cfg: Optional[SelectionConfig] = None,
+        question_positions: Optional[Sequence[int]] = None,
+        anchor_layer: Optional[int] = None,
+        relay_layer: Optional[int] = None,
+        minimal_cone: bool = True,
+        promote_from_front: bool = False,
+        adaptive_planner: Optional[Any] = None,
+        adaptive_plan: Optional[Any] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[mx.array, List[Any], PrefillStats]:
+        """Execute RedKnot-Anchor Hybrid Hot/Warm sparse prefill on Apple Silicon MLX."""
+        cfg = SelectionConfig() if selection_cfg is None else selection_cfg
+        if cfg.method == "full":
+            return self.prefill_full_native(token_ids, cancel_event=cancel_event)
+        if cfg.method == "full_compact":
+            return self.prefill_full_tail_compact(token_ids, cancel_event=cancel_event)
+
+        n = len(token_ids)
+        q_pos_np = (
+            default_question_positions(n, documents)
+            if question_positions is None
+            else np.asarray(question_positions, dtype=np.int32)
+        )
+        need_scores = cfg.method in ("progressive12", "progressive20", "progressive30", "onestage12") or (
+            adaptive_planner is not None
+        )
+        front = self.prefill_front_and_score(
+            token_ids,
+            q_pos_np,
+            anchor_layer=anchor_layer,
+            need_scores=need_scores,
+            cancel_event=cancel_event,
+        )
+        if adaptive_planner is not None and adaptive_plan is not None and front.anchor_scores is not None:
+            adaptive_plan = adaptive_planner.adapt_budget_from_anchor(
+                adaptive_plan,
+                anchor_scores=front.anchor_scores,
+                documents=documents,
+                prompt_tokens=n,
+                has_kv_sharing=self.topology.has_kv_sharing,
+            )
+            cfg = adaptive_plan.selection_cfg
+
+        return self.prefill_hybrid_tail(
+            front,
+            documents,
+            bank_map,
+            selection_cfg=cfg,
+            question_positions=q_pos_np,
+            relay_layer=relay_layer,
+            minimal_cone=minimal_cone,
+            promote_from_front=promote_from_front,
+            cancel_event=cancel_event,
+        )
 
     # ------------------------------------------------------------------
     # Path 4: Prefix-Cached Continuation (for Prefix-First Auto-Routing)
@@ -1137,9 +1226,11 @@ class RedKnotEngine:
         max_tokens: int = 256,
         temperature: float = 0.0,
         anti_rumination: bool = True,
+        max_thought_tokens: Optional[int] = None,
         early_close_answer_tokens: int = 128,
         start_in_thought: bool = False,
         on_token: Optional[Callable[[int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[List[int], float, str, Optional[RuminationEvent]]:
         """Run native mlx-lm Metal token-by-token decode from finalized KV cache."""
         t0 = time.perf_counter()
@@ -1151,12 +1242,14 @@ class RedKnotEngine:
             enabled=anti_rumination and bool(self.thought_end_ids),
             thought_start_ids=self.thought_start_ids,
             thought_end_ids=self.thought_end_ids,
+            max_thought_tokens=max_thought_tokens,
         )
         guard.reset(start_in_thought=start_in_thought)
         rumination_event: Optional[RuminationEvent] = None
         remaining_after_close: Optional[int] = None
 
         for step in range(max_tokens):
+            check_cancelled(cancel_event)
             if temperature <= 0.0:
                 tok_mx = mx.argmax(logits, axis=-1)
             else:
@@ -1217,11 +1310,12 @@ class RedKnotEngine:
         use_router: bool = False,
         keep_prefix_cache: bool = False,
         on_token: Optional[Callable[[int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> GenerationResult:
         """End-to-end prefill (routed or explicit) + native decode with full telemetry."""
         bank_map = bank_map or {}
         n = len(token_ids)
-        doc_tokens = sum(d.length for d in documents if d.doc_id in bank_map)
+        doc_tokens = sum(d.length for d in documents if d.is_warm_reusable and d.doc_id in bank_map)
         bank_hit_frac = doc_tokens / max(1, n)
 
         decision: Optional[RouteDecision] = None
@@ -1235,7 +1329,9 @@ class RedKnotEngine:
                 first_logits, cache, pstats = self._prefill_with_prefix_cache(
                     token_ids, decision.prefix_match_tokens
                 )
-            elif decision.route == "redknot" and documents and all(d.doc_id in bank_map for d in documents):
+            elif decision.route == "redknot" and any(
+                d.is_warm_reusable and d.doc_id in bank_map for d in documents
+            ):
                 first_logits, cache, pstats = self.prefill_redknot(
                     token_ids,
                     documents,
@@ -1243,15 +1339,22 @@ class RedKnotEngine:
                     selection_cfg=selection_cfg,
                     question_positions=question_positions,
                     minimal_cone=minimal_cone,
+                    cancel_event=cancel_event,
                 )
             else:
-                first_logits, cache, pstats = self.prefill_full_tail_compact(token_ids)
+                first_logits, cache, pstats = self.prefill_full_tail_compact(
+                    token_ids, cancel_event=cancel_event
+                )
         else:
             cfg = SelectionConfig() if selection_cfg is None else selection_cfg
             if cfg.method == "full":
-                first_logits, cache, pstats = self.prefill_full_native(token_ids)
+                first_logits, cache, pstats = self.prefill_full_native(
+                    token_ids, cancel_event=cancel_event
+                )
             elif cfg.method == "full_compact" or not documents:
-                first_logits, cache, pstats = self.prefill_full_tail_compact(token_ids)
+                first_logits, cache, pstats = self.prefill_full_tail_compact(
+                    token_ids, cancel_event=cancel_event
+                )
             else:
                 first_logits, cache, pstats = self.prefill_redknot(
                     token_ids,
@@ -1260,6 +1363,7 @@ class RedKnotEngine:
                     selection_cfg=cfg,
                     question_positions=question_positions,
                     minimal_cone=minimal_cone,
+                    cancel_event=cancel_event,
                 )
 
         # Detect if prompt already opens a thinking block
@@ -1276,6 +1380,7 @@ class RedKnotEngine:
             anti_rumination=anti_rumination,
             start_in_thought=start_in_thought,
             on_token=on_token,
+            cancel_event=cancel_event,
         )
 
         if keep_prefix_cache:

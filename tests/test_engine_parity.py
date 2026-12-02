@@ -7,10 +7,10 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from redknot_mini.arch import inspect_topology
-from redknot_mini.bank import BankStore, capture_document_bank, load_bank, save_bank
-from redknot_mini.engine import RedKnotEngine
-from redknot_mini.selector import DocumentSpan, SelectionConfig
+from redknot_mini.backends.mlx.bank_io import BankStore, capture_document_bank, load_bank, save_bank
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine
+from redknot_mini.core.selector import DocumentSpan, SelectionConfig
+from redknot_mini.models.gemma4 import inspect_topology
 
 
 def test_e4b_full_tail_compact_bit_exact_and_decode_parity(tiny_e4b_model):

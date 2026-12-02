@@ -1,14 +1,7 @@
-"""Honest Prefix-First + Non-Prefix Fallback router for consumer Apple Silicon serving.
-
-Reflects the empirical routing boundary established in RedKnot-Anchor (Round L29):
-- High exact leading prefix overlap (>= 50%): route to lossless native Prefix Cache.
-- Reordered/recombined multi-document queries (< 50% prefix overlap) with warm
-  compact KV banks (>= 35% bank coverage): route to RedKnot-Anchor progressive reuse.
-- Short or cold prompts: route to bit-exact TailCompact Full prefill.
-"""
+"""Honest Prefix-First + Non-Prefix Fallback router for consumer serving (Pure Python)."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Optional, Sequence
 
 
@@ -62,7 +55,7 @@ def longest_common_prefix(a: Sequence[int], b: Sequence[int]) -> int:
 
 
 class PrefixFirstRouter:
-    """Automatic router deciding between native Prefix Cache, RedKnot-Anchor, and Full."""
+    """Automatic router deciding between native Prefix Cache, RedKnot Hybrid, and Full."""
 
     def __init__(
         self,
@@ -94,49 +87,51 @@ class PrefixFirstRouter:
         n = len(token_ids)
         lcp = 0
         if has_warm_prefix_cache and self.last_prefix_tokens is not None:
-            lcp = longest_common_prefix(token_ids, self.last_prefix_tokens)
+            lcp = longest_common_prefix(self.last_prefix_tokens, token_ids)
         prefix_frac = lcp / max(1, n)
 
         if force_route is not None:
-            decision = RouteDecision(
+            dec = RouteDecision(
                 route=force_route,
                 prefix_match_tokens=lcp,
                 prefix_match_fraction=prefix_frac,
                 bank_hit_fraction=bank_hit_fraction,
-                reason=f"explicit_override:{force_route}",
+                reason=f"forced={force_route}",
             )
-            self.stats.record(decision)
-            return decision
+            self.stats.record(dec)
+            return dec
 
-        if has_warm_prefix_cache and prefix_frac >= self.prefix_hit_threshold and lcp >= 128:
-            decision = RouteDecision(
+        if has_warm_prefix_cache and prefix_frac >= self.prefix_hit_threshold:
+            dec = RouteDecision(
                 route="prefix_cache",
                 prefix_match_tokens=lcp,
                 prefix_match_fraction=prefix_frac,
                 bank_hit_fraction=bank_hit_fraction,
-                reason=f"prefix_hit={prefix_frac:.1%}>={self.prefix_hit_threshold:.0%}",
+                reason=f"leading prefix hit {prefix_frac*100:.1f}% >= {self.prefix_hit_threshold*100:.0f}%",
             )
         elif n >= self.min_redknot_tokens and bank_hit_fraction >= self.min_bank_hit_fraction:
-            decision = RouteDecision(
+            dec = RouteDecision(
                 route="redknot",
                 prefix_match_tokens=lcp,
                 prefix_match_fraction=prefix_frac,
                 bank_hit_fraction=bank_hit_fraction,
                 reason=(
-                    f"low_prefix={prefix_frac:.1%}, warm_bank={bank_hit_fraction:.1%}"
-                    f">={self.min_bank_hit_fraction:.0%}"
+                    f"non-prefix (lcp={prefix_frac*100:.1f}%), "
+                    f"warm bank coverage {bank_hit_fraction*100:.1f}% >= {self.min_bank_hit_fraction*100:.0f}%"
                 ),
             )
         else:
-            decision = RouteDecision(
+            why = (
+                f"short prompt ({n} < {self.min_redknot_tokens})"
+                if n < self.min_redknot_tokens
+                else f"low warm bank coverage ({bank_hit_fraction*100:.1f}% < {self.min_bank_hit_fraction*100:.0f}%)"
+            )
+            dec = RouteDecision(
                 route="full_compact",
                 prefix_match_tokens=lcp,
                 prefix_match_fraction=prefix_frac,
                 bank_hit_fraction=bank_hit_fraction,
-                reason=(
-                    f"short_or_cold(len={n}, bank_hit={bank_hit_fraction:.1%})"
-                ),
+                reason=f"lossless fallback: {why}",
             )
-
-        self.stats.record(decision)
-        return decision
+        self.stats.record(dec)
+        return dec

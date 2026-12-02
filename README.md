@@ -5,9 +5,9 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Apple Silicon MLX](https://img.shields.io/badge/Platform-Apple%20Silicon%20MLX-black.svg)](#quick-start)
 
-`RedKnot-mini` hides all systems complexity behind two commands:
-1. **One-click local bank build** (`redknot index`): auto-detects model family & hardware, incrementally writes compact `.safetensors` banks.
-2. **Zero-config adaptive inference** (`redknot ask` / `redknot serve`): `AdaptivePlanner` automatically chooses Prefix Cache vs. Non-Prefix RedKnot vs. Lossless `Full + TailCompact`, adapts sparse budget (`12% → 20% → 30% → lossless`) from anchor-layer attention concentration/entropy, and guards local memory.
+`RedKnot-mini` hides all systems complexity behind two steps built on **strict Hot/Cold separation** (never synchronous full-workspace sync!):
+1. **Millisecond Cold indexing + Lazy Warm promotion** (`redknot index` / `RedKnotRuntime.index`): scans files into lightweight Cold metadata in `< 0.5 s` (`0` GPU); edited/new files run immediately as **Hot online** (`0 ms` build wait); stable hot chunks promote asynchronously into `.rkbank` under strict Disk + RAM LRU caps.
+2. **Zero-config four-axis adaptive inference** (`redknot ask` / `redknot serve` / `RedKnotRuntime.ask`): `AdaptivePlanner` automatically routes Prefix Cache vs. Hybrid Hot/Warm RedKnot vs. Lossless `Full + TailCompact`, adapts sparse budget (`12% → 20% → 30% → lossless`) from anchor attention concentration/entropy, supports cooperative `cancel_event`, and guards local memory.
 
 ---
 
@@ -107,33 +107,42 @@ bash experiments/run_all_edge.sh
 
 ---
 
-## Repository Layout
+## Repository Layout (Strict 4-Layer Architecture)
 
 ```text
 RedKnot-mini/
 ├── redknot_mini/
-│   ├── arch.py          # Universal Gemma-4 topology auto-discovery (E2B/E4B/26B/31B)
-│   ├── qwen3_5.py       # Qwen3.8-27B / Qwen3.5 Gated DeltaNet affine (B_d, M_d) + FullAttn engine
-│   ├── planner.py       # Four-axis zero-config AdaptivePlanner (route / family / entropy / memory)
-│   ├── rope.py          # Contiguous & arbitrary-position RoPE / ProportionalRoPE
-│   ├── quant.py         # Native MLX group-64 INT4/INT8/BF16 KV pack/unpack/slice
-│   ├── attention.py     # Span-clustered native SDPA + custom Metal SIMD kernel + FP32 scorer
-│   ├── bank.py          # Early-Exit offline capture + atomic .safetensors mmap BankStore
-│   ├── selector.py      # Pure-question decoupled selection (token / block64 / chunk), 0-row-diff
-│   ├── engine.py        # Unified Gemma-4 RedKnotEngine (full / full_compact / redknot / decode)
-│   ├── router.py        # Prefix-First + Non-Prefix Fallback auto-router
-│   ├── thinking.py      # Zero-training OnlineRuminationGuard for Thinking mode
-│   ├── store.py         # Incremental local file/repo chunker & manifest store
-│   ├── server.py        # Zero-dependency OpenAI-compatible HTTP server (+ SSE)
-│   ├── bench.py         # Zero-archive RULER MK-NIAH, 4-Hop VT, 2-Hop QA, LongBench loader, Bootstrap CI
-│   └── cli.py           # `redknot {info,index,ask,bench,serve}` CLI
-├── experiments/         # E1-E4 reproducible benchmark runners + run_all_edge.sh
-├── tests/               # 22 Metal GPU parity & unit tests (Gemma 4 + Qwen3.8 DeltaNet math)
+│   ├── runtime.py               # Unified RedKnotRuntime facade (Cold/Hot index + Adaptive ask)
+│   ├── core/                    # Pure Python + NumPy (AST-tested: ZERO framework imports!)
+│   │   ├── contracts.py         # ContextSpan / ModelSpec / HardwareProfile / InferenceBackend
+│   │   ├── planner.py           # Four-axis AdaptivePlanner (route / family / entropy / memory)
+│   │   ├── selector.py          # token / block64 / chunk + Hot forced-online masking
+│   │   ├── router.py            # PrefixFirstRouter
+│   │   ├── thinking.py          # OnlineRuminationGuard + Agent step thought budget
+│   │   └── tiered_store.py      # Strict Hot/Cold TieredStore + AsyncBankBuilder + Dual LRU
+│   ├── models/                  # Model-family topology & bank-schema adapters
+│   │   ├── registry.py          # Auto-detection registry (Gemma 4 / Qwen 3.8)
+│   │   ├── gemma4.py            # Gemma4Adapter (E2B / E4B / 26B-A4B / 31B)
+│   │   └── qwen3_5.py           # Qwen35Adapter (Qwen3.8-27B / Qwen3.5 DeltaNet + Full)
+│   ├── backends/                # Pluggable thin execution backends
+│   │   ├── mlx/                 # Apple Silicon Metal + Linux mlx[cuda] (ready today!)
+│   │   │   ├── backend.py       # MLXBackend implementing InferenceBackend
+│   │   │   ├── gemma4_exec.py   # Gemma-4 Hybrid Hot/Warm sparse + 1-row MinimalCone
+│   │   │   ├── qwen35_exec.py   # Qwen3.8 Hybrid Hot/Warm DeltaNet affine (B_d, M_d)
+│   │   │   ├── attention.py     # Span-clustered SDPA + Metal SIMD kernel + FP32 scorer
+│   │   │   ├── rope.py          # Contiguous & arbitrary-position RoPE / ProportionalRoPE
+│   │   │   ├── quant.py         # Native MLX group-64 INT4/INT8/BF16 KV pack/unpack/slice
+│   │   │   └── bank_io.py       # Early-Exit capture + atomic .safetensors mmap BankStore
+│   │   ├── llamacpp/backend.py  # Unified llama.cpp light-patch backend contract (v0.3)
+│   │   └── exllamav3/backend.py # Optional RTX 4090 EXL3 backend contract
+│   ├── store.py / bench.py / server.py / cli.py
+├── experiments/                 # E1-E4 reproducible benchmark runners + run_all_edge.sh
+├── tests/                       # 29 unit, parity, hot/cold, and AST boundary tests
 └── docs/
-    ├── ARCHITECTURE.md      # Deep technical architecture & invariants
-    ├── BENCHMARKS.md        # Audited E1 results & ICML Hardware-Spectrum Table
-    ├── LLAMACPP_DESIGN.md   # Unified llama.cpp light patch (~600-800 LOC, Mac + 4090 + Vulkan)
-    └── CUDA_4090_ROADMAP.md # Discrete 24 GB RTX 4090 PCIe / PinnedHostPool memory analysis
+    ├── ARCHITECTURE.md          # Full v0.2 architecture (5 Mermaid diagrams + math)
+    ├── BENCHMARKS.md            # Audited E1 results & ICML Hardware-Spectrum Table
+    ├── LLAMACPP_DESIGN.md       # Unified llama.cpp light patch (~600-800 LOC, Mac + 4090 + Vulkan)
+    └── CUDA_4090_ROADMAP.md     # Discrete 24 GB RTX 4090 PCIe / PinnedHostPool analysis
 ```
 
 ---

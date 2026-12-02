@@ -1,12 +1,10 @@
-"""Auto-discovery of Gemma-4 hybrid attention and KV-sharing topology for MLX.
-
-Supports the entire Gemma-4 family (E2B, E4B, 26B-A4B MoE, 31B Dense) purely
-from the loaded MLX model's configuration with zero hardcoded layer indices.
-"""
+"""Gemma-4 model family adapter and topology auto-discovery (E2B / E4B / 26B-A4B / 31B)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+
+from ..core.contracts import BankFormatSpec, HardwareProfile, ModelSpec
 
 
 @dataclass(frozen=True)
@@ -53,12 +51,6 @@ class Gemma4Topology:
         return self.hidden_size_per_layer_input > 0
 
     def stored_bank_layers(self, anchor_layer: Optional[int] = None) -> Tuple[int, ...]:
-        """Layers that must be stored in the offline compact KV bank.
-
-        Front layers ``[0 .. anchor_layer]`` run densely online; shared-KV tail
-        layers ``[first_kv_shared_layer .. num_hidden_layers - 1]`` have no
-        independent KV projections and never need offline storage.
-        """
         anchor = self.default_anchor_layer if anchor_layer is None else anchor_layer
         return tuple(range(anchor + 1, self.first_kv_shared_layer))
 
@@ -85,36 +77,49 @@ class Gemma4Topology:
         group_size: int = 64,
         all_layers_bf16: bool = False,
     ) -> float:
-        """Exact analytical bytes/token for offline KV storage."""
-
         def elem_bytes(bits: int) -> float:
             if bits == 16:
                 return 2.0
-            # MLX affine quantization stores bits/8 payload + 2 bf16 (scale+bias) per group
             return bits / 8.0 + 4.0 / group_size
 
-        if all_layers_bf16:
-            layers = range(self.num_hidden_layers)
-        else:
-            layers = self.stored_bank_layers(anchor_layer)
-
+        layers = range(self.num_hidden_layers) if all_layers_bf16 else self.stored_bank_layers(anchor_layer)
         total = 0.0
         for i in layers:
             is_g = self.is_global(i)
             dim = self.layer_head_dim(i)
             n_kv = self.layer_n_kv_heads(i)
-            # K=V global layers store only the single pre-norm K tensor
             tensors = 1 if (not all_layers_bf16 and self.layer_uses_k_eq_v(i)) else 2
             b = 16 if all_layers_bf16 else (global_bits if is_g else swa_bits)
             total += tensors * n_kv * dim * elem_bytes(b)
         return total
 
     def mlp_tail_compute_fraction(self) -> float:
-        """Fraction of total model MLP FLOPs residing in KV-shared tail layers."""
         front_units = self.first_kv_shared_layer
         tail_mult = 2 if self.use_double_wide_mlp else 1
         tail_units = self.num_kv_shared_layers * tail_mult
         return tail_units / max(1, front_units + tail_units)
+
+    def to_model_spec(self, *, model_id: str = "") -> ModelSpec:
+        norm_types = tuple("global" if t == "full_attention" else "swa" for t in self.layer_types)
+        return ModelSpec(
+            family="gemma4",
+            model_type=self.model_type,
+            model_id=model_id or self.model_type,
+            num_layers=self.num_hidden_layers,
+            layer_types=norm_types,
+            kv_shared_from=self.previous_kvs,
+            anchor_layer=self.default_anchor_layer,
+            relay_layer=self.default_relay_layer,
+            sliding_window=self.sliding_window,
+            hidden_size=self.hidden_size,
+            max_position_embeddings=self.max_position_embeddings,
+            supports_minimal_cone=self.has_kv_sharing,
+            supports_affine_deltanet=False,
+            estimated_bank_kb_per_tok=round(
+                self.estimate_kv_bytes_per_token(swa_bits=4, global_bits=16) / 1024.0, 3
+            ),
+            extra=self.to_dict(),
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -140,10 +145,7 @@ class Gemma4Topology:
         full_kb = self.estimate_kv_bytes_per_token(all_layers_bf16=True) / 1024.0
         comp_kb = self.estimate_kv_bytes_per_token(swa_bits=4, global_bits=16) / 1024.0
         ratio = full_kb / max(1e-6, comp_kb)
-        shared_map = {
-            j: self.previous_kvs[j]
-            for j in self.shared_tail_layers
-        }
+        shared_map = {j: self.previous_kvs[j] for j in self.shared_tail_layers}
         shared_str = (
             f"{self.num_kv_shared_layers} shared layers "
             f"(L{self.first_kv_shared_layer}..L{self.num_hidden_layers - 1} -> "
@@ -166,15 +168,13 @@ class Gemma4Topology:
 
 
 def unwrap_gemma4(model: Any) -> Tuple[Any, Any, Any]:
-    """Return ``(outer_model, text_lm, text_backbone)`` for gemma4 or gemma4_text."""
     if hasattr(model, "language_model"):
         text_lm = model.language_model
-        text_backbone = text_lm.model
-        return model, text_lm, text_backbone
+        return model, text_lm, text_lm.model
     if hasattr(model, "model") and hasattr(model.model, "layers"):
         return model, model, model.model
     raise TypeError(
-        f"Unsupported model type {type(model).__name__}; expected mlx-lm gemma4 or gemma4_text."
+        f"Unsupported model type {type(model).__name__}; expected Gemma-4 text/VLM model."
     )
 
 
@@ -185,22 +185,17 @@ def _choose_anchor_and_relay(kv_global_layers: Tuple[int, ...]) -> Tuple[int, in
     n = len(kv_global_layers)
     if n == 1:
         relay = anchor
-    elif n == 2:
-        relay = kv_global_layers[1]
-    elif n == 3:
-        # e.g. Gemma-4-E2B: [4, 9, 14] -> anchor=4, relay=9
+    elif n in (2, 3):
         relay = kv_global_layers[1]
     elif n == 4:
-        # e.g. Gemma-4-E4B: [5, 11, 17, 23] -> anchor=5, relay=17 (mirrors DeepSeek L2->L14)
         relay = kv_global_layers[2]
     else:
-        # e.g. Gemma-4-26B [5,11,17,23,29] -> 17; Gemma-4-31B [5..59] -> 29
         relay = kv_global_layers[(n - 1) // 2]
     return anchor, relay
 
 
 def inspect_topology(model: Any) -> Gemma4Topology:
-    """Inspect a loaded MLX Gemma-4 model and derive its exact topology."""
+    """Inspect a loaded Gemma-4 model and derive its exact topology."""
     _, text_lm, text_backbone = unwrap_gemma4(model)
     cfg = text_backbone.config
 
@@ -223,7 +218,6 @@ def inspect_topology(model: Any) -> Gemma4Topology:
     n_kv = int(cfg.num_key_value_heads)
     n_global_kv = int(getattr(cfg, "num_global_key_value_heads", None) or n_kv)
     global_head_dim = int(getattr(cfg, "global_head_dim", None) or cfg.head_dim)
-
     anchor, relay = _choose_anchor_and_relay(kv_global_layers)
 
     return Gemma4Topology(
@@ -254,3 +248,36 @@ def inspect_topology(model: Any) -> Gemma4Topology:
         default_anchor_layer=anchor,
         default_relay_layer=relay,
     )
+
+
+class Gemma4Adapter:
+    """ModelAdapter implementation for the Gemma-4 family."""
+
+    family = "gemma4"
+
+    def matches(self, model_or_config: Any) -> bool:
+        if isinstance(model_or_config, dict) and not hasattr(model_or_config, "parameters"):
+            mt = str(model_or_config.get("model_type", model_or_config.get("text_config", {}).get("model_type", "")))
+            return mt.startswith("gemma4")
+        try:
+            _, _, tb = unwrap_gemma4(model_or_config)
+            cfg = getattr(tb, "config", None)
+            mt = str(getattr(cfg, "model_type", ""))
+            return mt.startswith("gemma4") or hasattr(cfg, "num_kv_shared_layers")
+        except Exception:
+            return False
+
+    def inspect(self, model: Any, *, model_id: str = "") -> ModelSpec:
+        return inspect_topology(model).to_model_spec(model_id=model_id)
+
+    def default_bank_format(self, spec: ModelSpec) -> BankFormatSpec:
+        return BankFormatSpec(
+            schema="rkbank_gemma4_v1",
+            global_bits=16,
+            local_bits=4,
+            state_bits=16,
+            group_size=64,
+        )
+
+    def default_granularity(self, hardware: HardwareProfile) -> str:
+        return "block64" if hardware.prefer_contiguous_blocks else "token"

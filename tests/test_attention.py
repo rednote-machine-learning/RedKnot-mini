@@ -5,7 +5,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from redknot_mini.attention import score_queries_causal, sparse_position_attention
+from redknot_mini.backends.mlx.attention import score_queries_causal, sparse_position_attention
 
 
 def _reference_attention(q, k, v, positions, window_size=0, scale=1.0):

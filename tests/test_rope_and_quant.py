@@ -6,8 +6,8 @@ import mlx.nn as nn
 import numpy as np
 from mlx_lm.models.rope_utils import ProportionalRoPE
 
-from redknot_mini.quant import pack_kv, unpack_kv
-from redknot_mini.rope import apply_rope_at_positions, apply_rope_contiguous, extract_rope_spec
+from redknot_mini.backends.mlx.quant import pack_kv, unpack_kv
+from redknot_mini.backends.mlx.rope import apply_rope_at_positions, apply_rope_contiguous, extract_rope_spec
 
 
 def test_rope_default_matches_native_noncontiguous():

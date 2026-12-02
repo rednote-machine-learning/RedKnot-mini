@@ -9,25 +9,26 @@ import numpy as np
 from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 from mlx_lm.models.qwen3_5 import GatedDeltaNet, TextModel as Qwen35TextModel, TextModelArgs as Qwen35Args
 
-from redknot_mini.bank import BankStore
-from redknot_mini.engine import RedKnotEngine
-from redknot_mini.planner import AdaptivePlanner, HardwareProfile
-from redknot_mini.qwen3_5 import (
+from redknot_mini.backends.mlx.bank_io import BankStore
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine
+from redknot_mini.backends.mlx.qwen35_exec import (
     Qwen35RedKnotEngine,
     capture_qwen35_bank,
     compose_deltanet_state,
     compute_chunk_affine_operator,
-    inspect_qwen35_topology,
     load_qwen35_bank,
     save_qwen35_bank,
 )
-from redknot_mini.selector import (
+from redknot_mini.core.contracts import HardwareProfile
+from redknot_mini.core.planner import AdaptivePlanner
+from redknot_mini.core.selector import (
     DocumentSpan,
     SelectionConfig,
     compute_score_concentration,
     extract_contiguous_spans,
     select_active_positions,
 )
+from redknot_mini.models.qwen3_5 import inspect_qwen35_topology
 
 
 def test_block64_and_chunk_selection_and_span_compression():
@@ -71,8 +72,9 @@ def test_adaptive_planner_entropy_and_routing():
         device_family="apple_silicon",
         device_name="Test M3 Pro",
         total_memory_gb=18.0,
+        transport_mode="unified_mmap",
         recommended_chunk_size=1024,
-        metal_cache_limit_gb=1.5,
+        cache_limit_gb=1.5,
         prefer_contiguous_blocks=True,
     )
     planner = AdaptivePlanner(hardware=hw, min_sparse_tokens=2048)

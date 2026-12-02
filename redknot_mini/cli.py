@@ -14,8 +14,8 @@ from .bench import (
     load_longbench_multihop_cases,
     score_prediction,
 )
-from .engine import RedKnotEngine, get_memory_snapshot
-from .selector import SelectionConfig
+from .backends.mlx.gemma4_exec import RedKnotEngine, get_memory_snapshot
+from .core.selector import SelectionConfig
 from .server import run_server
 from .store import LocalKnowledgeStore, format_prompt_with_documents
 

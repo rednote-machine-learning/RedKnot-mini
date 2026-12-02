@@ -10,10 +10,10 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from redknot_mini.bank import BankStore
+from redknot_mini.backends.mlx.bank_io import BankStore
+from redknot_mini.backends.mlx.gemma4_exec import RedKnotEngine
 from redknot_mini.bench import generate_multihop_qa_cases, score_prediction
-from redknot_mini.engine import RedKnotEngine
-from redknot_mini.selector import SelectionConfig
+from redknot_mini.core.selector import SelectionConfig
 
 
 def main() -> int:

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "redknot-mini"
+version = "0.1.0"
+description = "Consumer-hardware non-prefix KV cache reuse and progressive sparse prefill for hybrid attention LLMs on Apple Silicon (MLX)."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+  { name = "RedKnot-mini Contributors" }
+]
+keywords = ["mlx", "apple-silicon", "gemma4", "kv-cache", "long-context", "non-prefix-reuse", "redknot", "llm"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "mlx>=0.30.0",
+  "mlx-lm>=0.31.2",
+  "safetensors>=0.4.5",
+  "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+redknot = "redknot_mini.cli:main"
+redknot-mini = "redknot_mini.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/HuayiJin/RedKnot-mini"
+Repository = "https://github.com/HuayiJin/RedKnot-mini"
+
+[tool.setuptools.packages.find]
+include = ["redknot_mini*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

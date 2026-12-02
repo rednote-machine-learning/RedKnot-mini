@@ -1,0 +1,24 @@
+name: RedKnot-mini CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run unit tests (CPU fallback when Metal unavailable in hosted runner)
+        run: |
+          python -c "import mlx.core as mx; print('MLX:', mx.__version__, 'default:', mx.default_device())"
+          pytest -v tests

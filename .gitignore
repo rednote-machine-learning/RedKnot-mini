@@ -1,0 +1,21 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local caches, KV banks, and temporary benchmarks
+.redknot_cache/
+.redknot_banks/
+*.safetensors
+*.npz
+.DS_Store
+
+# Model weights
+models/
+checkpoints/

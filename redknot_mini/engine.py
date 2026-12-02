@@ -709,6 +709,8 @@ class RedKnotEngine:
         relay_layer: Optional[int] = None,
         minimal_cone: bool = True,
         promote_from_front: bool = False,
+        adaptive_planner: Optional[Any] = None,
+        adaptive_plan: Optional[Any] = None,
     ) -> Tuple[mx.array, List[Any], PrefillStats]:
         """Execute RedKnot-Anchor non-prefix sparse prefill on Apple Silicon MLX."""
         cfg = SelectionConfig() if selection_cfg is None else selection_cfg
@@ -737,7 +739,7 @@ class RedKnotEngine:
         q_anchor_vecs: List[mx.array] = []
         q_anchor_pos: List[np.ndarray] = []
         q_set = set(int(p) for p in q_pos_np)
-        need_anchor_score = cfg.method in ("progressive12", "progressive20", "onestage12")
+        need_anchor_score = cfg.method in ("progressive12", "progressive20", "progressive30", "onestage12")
 
         for start in range(0, n, self.chunk_size):
             end = min(n, start + self.chunk_size)
@@ -815,11 +817,22 @@ class RedKnotEngine:
 
         t_front_done = time.perf_counter()
 
+        # Optional Axis-3 score-concentration adaptive budget upgrade after anchor layer
+        if adaptive_planner is not None and adaptive_plan is not None and score_anchor_np is not None:
+            adaptive_plan = adaptive_planner.adapt_budget_from_anchor(
+                adaptive_plan,
+                anchor_scores=score_anchor_np,
+                documents=documents,
+                prompt_tokens=n,
+                has_kv_sharing=topo.has_kv_sharing,
+            )
+            cfg = adaptive_plan.selection_cfg
+
         # ---- Stage 1 Selection ----
         body_mask, _, _ = build_region_masks(n, documents, cfg)
         body_count = int(body_mask.sum())
         fractions = cfg.resolved_fractions()
-        is_progressive = cfg.method in ("progressive12", "progressive20") and relay > anchor
+        is_progressive = cfg.method in ("progressive12", "progressive20", "progressive30") and relay > anchor
 
         if cfg.method == "hkvd12":
             s1_scores = self._compute_hkvd_scores(h_anchor, documents, bank_map, anchor + 1)

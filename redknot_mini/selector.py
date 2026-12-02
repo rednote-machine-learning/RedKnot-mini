@@ -26,6 +26,7 @@ METHODS = (
     "onestage12",
     "progressive12",
     "progressive20",
+    "progressive30",
 )
 
 
@@ -54,8 +55,17 @@ class SelectionConfig:
     last_tail_width: int = 128
     short_chunk_guard: bool = True
     window: Tuple[int, int] = (0, 0)  # (left, right) smoothing in tokens; (0,0) = pure token grid
+    granularity: str = "token"  # "token" | "block64" | "block128" | "chunk"
+    block_size: int = 64
     random_seed: int = 42
     target_body_rows: Optional[int] = None  # Optional strict 0-row-diff matching override
+
+    def resolved_block_size(self) -> int:
+        if self.granularity == "block64":
+            return 64
+        if self.granularity == "block128":
+            return 128
+        return max(1, int(self.block_size))
 
     def resolved_fractions(self) -> Tuple[float, ...]:
         if self.method == "progressive12":
@@ -65,6 +75,10 @@ class SelectionConfig:
         if self.method == "progressive20":
             s1 = 0.12 if self.stage1_fraction is None else self.stage1_fraction
             sf = 0.20 if self.final_fraction is None else self.final_fraction
+            return (s1, sf)
+        if self.method == "progressive30":
+            s1 = 0.18 if self.stage1_fraction is None else self.stage1_fraction
+            sf = 0.30 if self.final_fraction is None else self.final_fraction
             return (s1, sf)
         if self.method in ("onestage12", "hkvd12", "random12"):
             sf = 0.12 if self.final_fraction is None else self.final_fraction
@@ -226,16 +240,65 @@ def select_active_positions(
         eligible = np.flatnonzero(body & ~active_mask)
         if len(eligible) > 0:
             take_n = min(need, len(eligible))
-            if scores is None:
+            if cfg.granularity in ("block64", "block128", "block"):
+                bs = cfg.resolved_block_size()
+                blocks: List[Tuple[float, np.ndarray]] = []
+                eff = scores if scores is not None else make_random_scores(seq_len, seed=cfg.random_seed)
+                for doc in documents:
+                    for b_start in range(doc.start, doc.end, bs):
+                        b_end = min(doc.end, b_start + bs)
+                        idx = np.arange(b_start, b_end, dtype=np.int32)
+                        idx = idx[~active_mask[idx]]
+                        if len(idx) == 0:
+                            continue
+                        b_score = float(np.max(eff[idx]))
+                        blocks.append((b_score, idx))
+                # Stable descending by score; earlier block breaks ties
+                blocks.sort(key=lambda item: (-item[0], int(item[1][0])))
+                picked = 0
+                for _, idx in blocks:
+                    if picked >= take_n:
+                        break
+                    if target_body_rows is not None and picked + len(idx) > take_n:
+                        # Exact 0-row-diff trim only when explicitly requested
+                        rem = take_n - picked
+                        active_mask[idx[:rem]] = True
+                        picked += rem
+                    else:
+                        active_mask[idx] = True
+                        picked += len(idx)
+            elif cfg.granularity == "chunk":
+                chunks: List[Tuple[float, np.ndarray]] = []
+                eff = scores if scores is not None else make_random_scores(seq_len, seed=cfg.random_seed)
+                for doc in documents:
+                    idx = np.arange(doc.start, doc.end, dtype=np.int32)
+                    idx = idx[~active_mask[idx]]
+                    if len(idx) == 0:
+                        continue
+                    # Top-8 mean balances peak evidence sensitivity and noise resistance
+                    seg_sc = eff[idx]
+                    k_top = min(8, len(seg_sc))
+                    top_vals = np.partition(seg_sc, -k_top)[-k_top:]
+                    c_score = float(np.mean(top_vals))
+                    chunks.append((c_score, idx))
+                chunks.sort(key=lambda item: (-item[0], int(item[1][0])))
+                picked = 0
+                for _, idx in chunks:
+                    if picked >= take_n and picked > 0:
+                        break
+                    active_mask[idx] = True
+                    picked += len(idx)
+            elif scores is None:
                 rng = np.random.default_rng(cfg.random_seed)
                 chosen = rng.choice(eligible, size=take_n, replace=False)
+                active_mask[chosen] = True
             else:
                 eff_scores = np.where(body & ~active_mask, scores, -np.inf)
                 eff_scores = _smooth_document_scores(eff_scores, documents, cfg.window)
                 # Stable descending sort; lower token position breaks ties deterministically
                 order = np.argsort(-eff_scores[eligible], kind="stable")
                 chosen = eligible[order[:take_n]]
-            active_mask[chosen] = True
+                active_mask[chosen] = True
 
     active = np.flatnonzero(active_mask).astype(np.int32)
     if previous_positions is None:
@@ -243,6 +306,62 @@ def select_active_positions(
     else:
         added = np.flatnonzero(active_mask & ~prev_mask).astype(np.int32)
     return active, added
+
+
+def extract_contiguous_spans(positions: np.ndarray) -> List[Tuple[int, int]]:
+    """Compress sorted 1-D integer positions into half-open ``[(start, end), ...]`` spans."""
+    if len(positions) == 0:
+        return []
+    pos = np.asarray(positions, dtype=np.int64)
+    breaks = np.flatnonzero(np.diff(pos) > 1) + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [len(pos)]))
+    return [(int(pos[s]), int(pos[e - 1]) + 1) for s, e in zip(starts, ends)]
+
+
+def compute_score_concentration(
+    scores: np.ndarray,
+    documents: Sequence[DocumentSpan],
+    *,
+    top_fraction: float = 0.12,
+) -> dict[str, float]:
+    """Measure anchor-layer attention concentration to drive adaptive sparse budgeting.
+
+    Returns:
+        - ``top12_mass``: fraction of total body probability mass in the top ``top_fraction`` tokens.
+        - ``normalized_entropy``: Shannon entropy normalized to ``[0, 1]`` (0=single needle, 1=uniform).
+        - ``top1_chunk_share``: fraction of mass concentrated in the single top document chunk.
+    """
+    if not documents or len(scores) == 0:
+        return {"top12_mass": 1.0, "normalized_entropy": 0.0, "top1_chunk_share": 1.0}
+
+    body_segs = []
+    chunk_masses = []
+    for doc in documents:
+        seg = np.asarray(scores[doc.start : doc.end], dtype=np.float64)
+        seg = np.where(np.isfinite(seg), np.maximum(seg, 0.0), 0.0)
+        body_segs.append(seg)
+        chunk_masses.append(float(seg.sum()))
+
+    vals = np.concatenate(body_segs) if body_segs else np.zeros(0, dtype=np.float64)
+    n = len(vals)
+    total = float(vals.sum())
+    if n <= 1 or total <= 1e-12:
+        return {"top12_mass": 0.0, "normalized_entropy": 1.0, "top1_chunk_share": 0.0}
+
+    p = vals / total
+    k = max(1, min(n, ceil(top_fraction * n)))
+    top_mass = float(np.partition(p, -k)[-k:].sum())
+
+    nz = p[p > 0.0]
+    entropy = float(-np.sum(nz * np.log(nz)))
+    norm_entropy = float(entropy / np.log(n)) if n > 1 else 0.0
+    top1_chunk = max(chunk_masses) / total if chunk_masses else 0.0
+    return {
+        "top12_mass": round(top_mass, 4),
+        "normalized_entropy": round(norm_entropy, 4),
+        "top1_chunk_share": round(top1_chunk, 4),
+    }
 
 
 def default_question_positions(

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "redknot-mini"
-version = "0.1.0"
-description = "Consumer-hardware non-prefix KV cache reuse and progressive sparse prefill for hybrid attention LLMs on Apple Silicon (MLX)."
+version = "0.2.0"
+description = "Consumer-hardware one-click KV bank indexing and zero-config adaptive non-prefix inference for Gemma 4 & Qwen 3.8."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"

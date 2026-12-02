@@ -1,11 +1,13 @@
 # RedKnot-mini
 
-**Consumer-hardware non-prefix KV cache reuse and progressive sparse prefill for hybrid-attention LLMs (Gemma 4 on Apple Silicon / MLX, with CUDA/RTX 4090 backend planned).**
+**Consumer-hardware one-click KV bank indexing and zero-config adaptive non-prefix inference for hybrid-attention LLMs — supporting Gemma 4 (`E2B / E4B / 26B-A4B / 31B`) and Qwen 3.8 (`Qwen3.8-27B` Gated DeltaNet + Full Attention), with a unified `llama.cpp` consumer backend roadmap for Apple Silicon + RTX 4090.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Apple Silicon MLX](https://img.shields.io/badge/Platform-Apple%20Silicon%20MLX-black.svg)](#quick-start)
 
-`RedKnot-mini` brings datacenter-grade non-prefix KV cache reuse from the **RedKnot** architecture down to **16 GB consumer machines** (Mac Mini / MacBook Pro, zero Swap, Wired Metal peak `≤ 11 GB`) — eliminating the 30-second to 8-minute prompt-prefill wait when querying local documents, notes, PDFs, or repositories in arbitrary, changing orders where standard prefix caching collapses to **`0%` hits**.
+`RedKnot-mini` hides all systems complexity behind two commands:
+1. **One-click local bank build** (`redknot index`): auto-detects model family & hardware, incrementally writes compact `.safetensors` banks.
+2. **Zero-config adaptive inference** (`redknot ask` / `redknot serve`): `AdaptivePlanner` automatically chooses Prefix Cache vs. Non-Prefix RedKnot vs. Lossless `Full + TailCompact`, adapts sparse budget (`12% → 20% → 30% → lossless`) from anchor-layer attention concentration/entropy, and guards local memory.
 
 ---
 
@@ -45,18 +47,18 @@ Prefix caching (RadixAttention, vLLM/LMCache, `mlx-lm` prompt cache) only helps 
 
 ---
 
-## Supported Gemma 4 Family (Auto-Discovered)
+## Supported Model Families (Auto-Discovered)
 
-`redknot_mini.arch.inspect_topology()` automatically discovers every model's layer layout, KV sharing map, `ProportionalRoPE`, `K=V` globals, PLE, and MoE blocks:
+`RedKnot-mini` auto-discovers model topology directly from loaded weights — supporting **both** SWA+Global+KV-Shared models (**Gemma 4**) and 3:1 Gated-DeltaNet + Full-Attention models (**Qwen 3.8 / 3.5**):
 
-| Model (4-bit MLX) | Target Hardware | Layers (Shared Tail) | KV Globals | Bank Size (`BF16+INT4`) | Key Optimization |
-|---|---|---:|---|---:|---|
-| `mlx-community/gemma-4-e2b-it-4bit` | 16 GB Mac Mini / Air | `35` (`20` shared, `72.7%` MLP) | `L4, L9, L14` | `~9.1 KB/tok` (`0.57 GiB` @ 64K) | `MinimalCone` + `L4 → L9` |
-| **`mlx-community/gemma-4-e4b-it-4bit`** | **16–18 GB Mac Mini / Pro** | **`42` (`18` shared, `42.9%` MLP)** | **`L5, L11, L17, L23`** | **`20.44 KB/tok` (`1.28 GiB` @ 64K)** | **`MinimalCone` + `L5 → L17`** |
-| `mlx-community/gemma-4-26b-a4b-it-4bit` | 32–64 GB Mac / 24 GB 4090* | `30` (`0` shared, `K=V` Global) | `L5..L29` (`6`) | `~18 KB/tok` (`K=V` halved) | `L5 → L17` MoE sparse prefill |
-| `mlx-community/gemma-4-31b-it-4bit` | 32–64 GB Mac Studio | `60` (`0` shared, `K=V` Global) | `L5..L59` (`10`) | `K=V` halved | Deep sparse prefill |
+| Model Family & Checkpoint | Target Consumer Hardware | Attention Topology | Offline Bank Format | Non-Prefix Strategy |
+|---|---|---|---|---|
+| **`Gemma-4-E2B-it-4bit`** | 16 GB Mac Mini / Air | `35L` (`20` KV-shared tail, `72.7%` MLP) | Early-Exit `L14`, `Pre-pRoPE + INT4 SWA` (`~9.1 KB/tok`) | `MinimalCone` + `L4 → L9` (`block64`/`token`) |
+| **`Gemma-4-E4B-it-4bit`** | **16–18 GB Mac Mini / Pro** | **`42L` (`18` KV-shared tail, `42.9%` MLP)** | **Early-Exit `L23`, `Pre-pRoPE + INT4 SWA` (`20.44 KB/tok`)** | **`MinimalCone` + `L5 → L17` (`block64`/`token`)** |
+| **`Gemma-4-26B-A4B`** | 32–64 GB Mac / **RTX 4090 (24 GB)** | `30L` MoE (`K=V` Global, SWA-1024) | `Pre-pRoPE raw_K (2× smaller) + INT4 SWA` (`~18 KB/tok`) | `L5 → L17` progressive sparse prefill |
+| **`Qwen3.8-27B` (`qwen3_5`)** | 32–64 GB Mac / **RTX 4090 (24 GB)** | **`64L` (`48` Gated DeltaNet + `16` Full Attn)** | **16L `Pre-pRoPE KV` + 48L exact affine `(B_d, M_d, conv3)`** | **`O(1)` affine state chain `S @ M_d + B_d` + contiguous chunk refresh** |
 
-*\*RTX 4090 (24 GB CUDA / Triton) backend architecture is documented in [docs/CUDA_4090_ROADMAP.md](docs/CUDA_4090_ROADMAP.md).*
+> **Unified `llama.cpp` Consumer Backend Roadmap**: Instead of heavy datacenter stacks (SGLang/vLLM) or separate PyTorch+Triton CUDA maintenance, `RedKnot-mini` validates contiguous `block64`/`chunk` recipes and exact DeltaNet `(B_d, M_d)` composition in Python/MLX first, then targets a single ~600–800-line `llama.cpp` patch (`redknot-llama`) covering **Mac Metal + RTX 4090 CUDA + Vulkan + GGUF** with zero custom GPU shaders. See [docs/LLAMACPP_DESIGN.md](docs/LLAMACPP_DESIGN.md).
 
 ---
 
@@ -111,12 +113,14 @@ bash experiments/run_all_edge.sh
 RedKnot-mini/
 ├── redknot_mini/
 │   ├── arch.py          # Universal Gemma-4 topology auto-discovery (E2B/E4B/26B/31B)
+│   ├── qwen3_5.py       # Qwen3.8-27B / Qwen3.5 Gated DeltaNet affine (B_d, M_d) + FullAttn engine
+│   ├── planner.py       # Four-axis zero-config AdaptivePlanner (route / family / entropy / memory)
 │   ├── rope.py          # Contiguous & arbitrary-position RoPE / ProportionalRoPE
 │   ├── quant.py         # Native MLX group-64 INT4/INT8/BF16 KV pack/unpack/slice
 │   ├── attention.py     # Span-clustered native SDPA + custom Metal SIMD kernel + FP32 scorer
 │   ├── bank.py          # Early-Exit offline capture + atomic .safetensors mmap BankStore
-│   ├── selector.py      # Pure-question decoupled selection, short-chunk guard, 0-row-diff matching
-│   ├── engine.py        # Unified RedKnotEngine (full / full_compact / redknot / decode)
+│   ├── selector.py      # Pure-question decoupled selection (token / block64 / chunk), 0-row-diff
+│   ├── engine.py        # Unified Gemma-4 RedKnotEngine (full / full_compact / redknot / decode)
 │   ├── router.py        # Prefix-First + Non-Prefix Fallback auto-router
 │   ├── thinking.py      # Zero-training OnlineRuminationGuard for Thinking mode
 │   ├── store.py         # Incremental local file/repo chunker & manifest store
@@ -124,11 +128,12 @@ RedKnot-mini/
 │   ├── bench.py         # Zero-archive RULER MK-NIAH, 4-Hop VT, 2-Hop QA, LongBench loader, Bootstrap CI
 │   └── cli.py           # `redknot {info,index,ask,bench,serve}` CLI
 ├── experiments/         # E1-E4 reproducible benchmark runners + run_all_edge.sh
-├── tests/               # 17 Metal GPU parity & unit tests
+├── tests/               # 22 Metal GPU parity & unit tests (Gemma 4 + Qwen3.8 DeltaNet math)
 └── docs/
     ├── ARCHITECTURE.md      # Deep technical architecture & invariants
     ├── BENCHMARKS.md        # Audited E1 results & ICML Hardware-Spectrum Table
-    └── CUDA_4090_ROADMAP.md # 24 GB RTX 4090 / CUDA + Triton + PinnedHostPool design
+    ├── LLAMACPP_DESIGN.md   # Unified llama.cpp light patch (~600-800 LOC, Mac + 4090 + Vulkan)
+    └── CUDA_4090_ROADMAP.md # Discrete 24 GB RTX 4090 PCIe / PinnedHostPool memory analysis
 ```
 
 ---

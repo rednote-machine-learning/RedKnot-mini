@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 authors = [
-  { name = "RedKnot-mini Contributors" }
+  { name = "HuayiJin" }
 ]
 keywords = ["mlx", "apple-silicon", "gemma4", "kv-cache", "long-context", "non-prefix-reuse", "redknot", "llm"]
 classifiers = [
@@ -38,8 +38,8 @@ redknot = "redknot_mini.cli:main"
 redknot-mini = "redknot_mini.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/HuayiJin/RedKnot-mini"
-Repository = "https://github.com/HuayiJin/RedKnot-mini"
+Homepage = "https://github.com/rednote-machine-learning/RedKnot-mini"
+Repository = "https://github.com/rednote-machine-learning/RedKnot-mini"
 
 [tool.setuptools.packages.find]
 include = ["redknot_mini*"]

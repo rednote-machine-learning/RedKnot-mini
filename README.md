@@ -5,6 +5,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Apple Silicon MLX](https://img.shields.io/badge/Platform-Apple%20Silicon%20MLX-black.svg)](#quick-start)
 
+> Created and maintained by **[@HuayiJin](https://github.com/HuayiJin)** as the consumer-hardware companion to [RedKnot](https://github.com/rednote-machine-learning/RedKnot).
+
 `RedKnot-mini` hides all systems complexity behind two steps built on **strict Hot/Cold separation** (never synchronous full-workspace sync!):
 1. **Millisecond Cold indexing + Lazy Warm promotion** (`redknot index` / `RedKnotRuntime.index`): scans files into lightweight Cold metadata in `< 0.5 s` (`0` GPU); edited/new files run immediately as **Hot online** (`0 ms` build wait); stable hot chunks promote asynchronously into `.rkbank` under strict Disk + RAM LRU caps.
 2. **Zero-config four-axis adaptive inference** (`redknot ask` / `redknot serve` / `RedKnotRuntime.ask`): `AdaptivePlanner` automatically routes Prefix Cache vs. Hybrid Hot/Warm RedKnot vs. Lossless `Full + TailCompact`, adapts sparse budget (`12% → 20% → 30% → lossless`) from anchor attention concentration/entropy, supports cooperative `cancel_event`, and guards local memory.
@@ -33,9 +35,9 @@ Prefix caching (RadixAttention, vLLM/LMCache, `mlx-lm` prompt cache) only helps 
 
 ---
 
-## Verified v0.1 Real-Silicon Results (Apple M3 Pro, 18 GB Unified Memory)
+## Verified v0.2 Real-Silicon Results (Apple M3 Pro, 18 GB Unified Memory)
 
-> **v0.1 Verification Status**: All **17/17 Metal GPU parity & component unit tests** pass (`pytest -v`, `1.61 s`), and **E1 (`8K / 16K / 64K`)** real-weight baselines on `mlx-community/gemma-4-e4b-it-4bit` (`4.20 GB` Metal resident) are verified in [experiments/results/e1_baseline.json](experiments/results/e1_baseline.json). Full off-hours `E2 / E3 / E4` sweeps can be reproduced with one command (`bash experiments/run_all_edge.sh`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for details and the ICML hardware-spectrum table.
+> **v0.2 Verification Status**: All **29/29 unit, Metal parity, Qwen3.8 DeltaNet affine, hot/cold separation, and AST boundary tests** pass (`pytest -v`, `2.41 s`), and **E1 (`8K / 16K / 64K`)** real-weight baselines on `mlx-community/gemma-4-e4b-it-4bit` (`4.20 GB` Metal resident) are verified in [experiments/results/e1_baseline.json](experiments/results/e1_baseline.json). Full off-hours `E2 / E3 / E4` sweeps can be reproduced with one command (`bash experiments/run_all_edge.sh`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for details and the ICML hardware-spectrum table.
 
 | Context Length | Stock `mlx-lm` Full Native TTFT | Lossless 1-Row `Full + TailCompact` TTFT | Speedup (0-Approx!) | Decode (`Full → Compact`) | Peak Metal (`Full → Compact`) | Greedy Parity (32 tok) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -67,7 +69,7 @@ Prefix caching (RadixAttention, vLLM/LMCache, `mlx-lm` prompt cache) only helps 
 ### 1. Install (Apple Silicon, Python ≥ 3.10)
 
 ```bash
-git clone https://github.com/HuayiJin/RedKnot-mini.git
+git clone https://github.com/rednote-machine-learning/RedKnot-mini.git
 cd RedKnot-mini
 python3 -m venv .venv
 source .venv/bin/activate
@@ -152,6 +154,10 @@ RedKnot-mini/
 - **When to use Prefix Cache instead**: If consecutive prompts share ≥50% leading tokens in identical order (multi-turn chat over a static prompt), native prefix caching is strictly faster and lossless — `PrefixFirstRouter` routes those automatically.
 - **When `RedKnot-mini` shines**: Dynamic multi-document RAG, local codebases, and agent tool outputs where blocks are reused in changing orders (`0%` prefix hit) and evidence is sparse relative to total context (`16K–128K`).
 - **Task scope**: Sparse `12%` prefill excels at retrieval, multi-hop QA, and code localization; dense whole-document summarization over every sentence should use `method="full_compact"` (still `2.0×–2.7×` faster than stock `mlx-lm` with zero approximation!).
+
+## Author & Maintainer
+
+Created and maintained by **[@HuayiJin](https://github.com/HuayiJin)** (`RedNote Machine Learning Team`), as a standalone lightweight companion to [rednote-machine-learning/RedKnot](https://github.com/rednote-machine-learning/RedKnot).
 
 ## License
 

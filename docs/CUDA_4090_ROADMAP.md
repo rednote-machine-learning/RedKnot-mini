@@ -10,7 +10,7 @@ This document specifies how `RedKnot-mini` extends from Apple Silicon Unified Me
 |---|---|---|---|
 | Memory Model | Unified CPU/GPU pool (`16–18 GB` total) | Split `24 GB` VRAM + `32–64 GB` DDR5 Host RAM | Banks live in **Pinned DDR5 RAM**, not VRAM |
 | Bank Transport | Zero-copy `mmap` (`mx.load`) | PCIe 4.0 x16 (`~24–26 GB/s` pinned H2D) | **Layer-pipelined async double-buffered H2D** hides transfer |
-| Compute Throughput | `~14 TFLOPS` FP16 (compute-bound at 64K) | `165 TFLOPS` BF16 / `330 TFLOPS` FP8 (`>10×` faster) | Host Python overhead & scatter stalls become first-order (same Amdahl lesson as Blackwell B300!) |
+| Compute Throughput | `~14 TFLOPS` FP16 (compute-bound at 64K) | `165 TFLOPS` BF16 / `330 TFLOPS` FP8 (`>10×` faster) | Host Python overhead & scatter stalls become first-order |
 | Sweet-Spot Models | `Gemma-4-E2B-4bit` (`2.5 GB`), `E4B-4bit` (`4.2 GB`) | **`Gemma-4-E4B (FP8/BF16, ~9 GB)`** & **`Gemma-4-26B-A4B (W4A16 Marlin, ~15.5 GB)`** | Lossless FP8 on E4B up to `128K–256K`, or MoE 26B-A4B flagship on 1 card! |
 | Kernel Stack | MLX `mx.fast.sdpa` + `mx.fast.metal_kernel` | **Triton Fused Sparse-Pos FlashAttention** + **Marlin/FP8 GEMM** | Fused on-the-fly INT4 SWA dequant inside Triton attention loop |
 
@@ -20,7 +20,7 @@ This document specifies how `RedKnot-mini` extends from Apple Silicon Unified Me
 
 ### 2.1 Backend Separation (Zero Duplication of Core Logic)
 Keep `selector.py`, `router.py`, `thinking.py`, `store.py`, `server.py`, and `bench.py` completely framework-agnostic, and introduce `redknot_mini/backends/cuda/`:
-- `pinned_pool.py` — Double-buffered pinned DDR5 host slab allocator (directly adapted from our B300 `PinnedHostPool` breakthrough that cut pageable `CPU gather + H2D` `3.85×`!).
+- `pinned_pool.py` — Double-buffered pinned DDR5 host slab allocator to avoid pageable `CPU gather + H2D` overhead.
 - `attn_triton.py` — Fused Triton sparse-position causal + SWA FlashAttention kernel.
 - `quant_triton.py` — Fused group-64 INT4 SWA pack/unpack & optional on-the-fly dequant in Triton.
 - `rope_triton.py` — Fused contiguous & arbitrary-position RoPE / `ProportionalRoPE`.
@@ -40,7 +40,7 @@ For a `64K` compact bank (`~1.28 GiB` on `Gemma-4-E4B`, or `~1.2–1.4 GiB` on `
 
 ### 2.4 Double-Buffered `PinnedHostPool` for Ultra-Long (`128K–256K`) `FrontFrames`
 - At `128K–256K` on `24 GB` VRAM, keeping full-length `h_anchor` (`256K × 2560 × 2B ≈ 1.31 GB`, or `2.0 GB` on 26B) on GPU is tight alongside `15.5 GB` weights and KV caches.
-- Offloading `h_anchor` chunk-by-chunk to pre-allocated pinned DDR5 slabs and gathering Stage-1/Stage-2 active rows via `torch.index_select(..., out=pinned_staging)` + `non_blocking=True` avoids PyTorch's pageable staging trap (the exact trap that cost `+2.365 s` on B300 before `PinnedHostPool`!).
+- Offloading `h_anchor` chunk-by-chunk to pre-allocated pinned DDR5 slabs and gathering Stage-1/Stage-2 active rows via `torch.index_select(..., out=pinned_staging)` + `non_blocking=True` avoids PyTorch's pageable staging overhead.
 
 ### 2.5 Model-Specific Wins on Single RTX 4090 (24 GB)
 1. **`Gemma-4-E4B-it` (`FP8` / `BF16`, `~9 GB` VRAM)**:

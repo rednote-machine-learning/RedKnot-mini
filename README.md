@@ -37,7 +37,7 @@ Prefix caching (RadixAttention, vLLM/LMCache, `mlx-lm` prompt cache) only helps 
 
 ## Verified v0.2 Real-Silicon Results (Apple M3 Pro, 18 GB Unified Memory)
 
-> **v0.2 Verification Status**: All **29/29 unit, Metal parity, Qwen3.8 DeltaNet affine, hot/cold separation, and AST boundary tests** pass (`pytest -v`, `2.41 s`), and **E1 (`8K / 16K / 64K`)** real-weight baselines on `mlx-community/gemma-4-e4b-it-4bit` (`4.20 GB` Metal resident) are verified in [experiments/results/e1_baseline.json](experiments/results/e1_baseline.json). Full off-hours `E2 / E3 / E4` sweeps can be reproduced with one command (`bash experiments/run_all_edge.sh`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for details and the ICML hardware-spectrum table.
+> **v0.2 Verification Status**: All **29/29 unit, Metal parity, Qwen3.8 DeltaNet affine, hot/cold separation, and AST boundary tests** pass (`pytest -v`, `2.41 s`), and **E1 (`8K / 16K / 64K`)** real-weight baselines on `mlx-community/gemma-4-e4b-it-4bit` (`4.20 GB` Metal resident) are verified in [experiments/results/e1_baseline.json](experiments/results/e1_baseline.json). Full off-hours `E2 / E3 / E4` sweeps can be reproduced with one command (`bash experiments/run_all_edge.sh`); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for details and reproduction commands.
 
 | Context Length | Stock `mlx-lm` Full Native TTFT | Lossless 1-Row `Full + TailCompact` TTFT | Speedup (0-Approx!) | Decode (`Full → Compact`) | Peak Metal (`Full → Compact`) | Greedy Parity (32 tok) |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -142,7 +142,7 @@ RedKnot-mini/
 ├── tests/                       # 29 unit, parity, hot/cold, and AST boundary tests
 └── docs/
     ├── ARCHITECTURE.md          # Full v0.2 architecture (5 Mermaid diagrams + math)
-    ├── BENCHMARKS.md            # Audited E1 results & ICML Hardware-Spectrum Table
+    ├── BENCHMARKS.md            # Audited E1 results & reproduction guide
     ├── LLAMACPP_DESIGN.md       # Unified llama.cpp light patch (~600-800 LOC, Mac + 4090 + Vulkan)
     └── CUDA_4090_ROADMAP.md     # Discrete 24 GB RTX 4090 PCIe / PinnedHostPool analysis
 ```

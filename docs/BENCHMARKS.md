@@ -1,6 +1,6 @@
-# RedKnot-mini Benchmarks & Hardware-Spectrum Evaluation
+# RedKnot-mini Benchmarks & Consumer Hardware Evaluation
 
-This document records verified real-silicon measurements for `RedKnot-mini` alongside our datacenter hardware-spectrum reference numbers (8×H200 SM90 and 8×B300 SM10.3) and provides exact commands to reproduce the full E1–E4 suite.
+This document records verified real-silicon measurements for `RedKnot-mini` on consumer hardware alongside target deployment tiers, and provides exact commands to reproduce the full E1–E4 suite.
 
 ---
 
@@ -22,16 +22,16 @@ This document records verified real-silicon measurements for `RedKnot-mini` alon
 
 ---
 
-## 2. Full Hardware-Spectrum Comparison (Consumer Edge → Datacenter)
+## 2. Target Consumer Hardware Matrix
 
-RedKnot's unified non-prefix KV reuse principle spans three orders of magnitude in hardware cost and memory bandwidth:
+`RedKnot-mini` targets consumer Apple Silicon unified-memory machines and single-GPU desktop/workstation setups:
 
 | Tier & Hardware | Target Model & Topology | Context | Bank Storage (`KB/tok`) | Storage Transport | Full Prefill TTFT | RedKnot TTFT (Speedup) | Peak Memory | Break-Even $N^*$ | Status |
 |---|---|---:|---:|---|---:|---:|---:|---:|---|
 | **Consumer Edge** — Apple M3 Pro (`18 GB` UMA, `≤11 GB` Mac Mini budget) | `Gemma-4-E4B-it-4bit` (`42L`, `18` shared, `4` KV globals) | `64K` | `20.44` (`1.28 GiB`) | Unified-Memory `mmap` | `487.23 s` (`Full`) / `181.20 s` (`TailCompact`) | *Run `run_all_edge.sh` (E2–E4 pending off-hours)* | **`6.39–6.89 GB`** | *E2–E4* | E1 verified; E2–E4 scripts ready |
 | **Consumer Workstation** — 1×RTX 4090 (`24 GB` VRAM + `64 GB` DDR5) | `Gemma-4-E4B (FP8)` / `Gemma-4-26B-A4B (W4A16)` | `64K–128K` | `18–20.4` (`~1.3 GiB`) | Pinned DDR5 → Async PCIe 4.0 H2D (`~53 ms` hidden) | *See Roadmap* | *Target `3–5×` vs Full* | `≤20 GB` VRAM | *Target `3–6`* | Roadmap ([CUDA_4090_ROADMAP.md](CUDA_4090_ROADMAP.md)) |
-| **Datacenter Hopper** — 8×NVIDIA H200 (`SM90`, `141 GiB/GPU`) | `DeepSeek-V4.1-Flash` (`40L`, `20` shared, `4` KV globals) | `128K–512K` | `9.80` (`973.6 MB` @ 99K) | Pinned Host RAM + `tmpfs` (`1.2%` I/O) | `69.67–379.77 s` | **`24.32–133.26 s` (`2.85×–2.99×`)** | `94.1–122.8 GiB` | **`2–6`** | Verified (RedKnot-V4.1) |
-| **Datacenter Blackwell** — 8×NVIDIA B300 (`SM10.3`, `268.6 GiB/GPU`) | `DeepSeek-V4.1-Flash` (`40L`, `20` shared, `4` KV globals) | `64K–440K` (res) / `512K` (pool) | `9.80` | Resident HBM / `PinnedHostPool` (`3.85×` H2D) | `1.09–8.78 s` | **`0.46–4.69 s` (`2.38×–2.86×` res / `1.87×` @ 512K)** | `184.7–266.2 GiB` | **`5–6`** (`≥256K`) | Verified (RedKnot-V4.1) |
+
+> Datacenter-scale evaluations are maintained separately in the main [RedKnot](https://github.com/rednote-machine-learning/RedKnot) repository.
 
 ---
 

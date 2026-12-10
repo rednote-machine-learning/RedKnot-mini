@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E4: 0% Prefix Hit 16K-32K Multi-Doc Multi-Hop + RULER evaluation & ICML Hardware Spectrum Table."""
+"""E4: 0% Prefix Hit 16K-32K Multi-Doc Multi-Hop + RULER evaluation."""
 from __future__ import annotations
 
 import argparse
